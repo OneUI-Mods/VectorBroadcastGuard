@@ -33,7 +33,7 @@ class HookEntry : XposedModule() {
     }
 
     private fun install(classLoader: ClassLoader): Boolean {
-        if (Build.VERSION.SDK_INT != 37 || Build.DISPLAY != SUPPORTED_BUILD) return false
+        if (Build.VERSION.SDK_INT != 37 || Build.DISPLAY !in SUPPORTED_BUILDS) return false
         return runCatching {
             val hooks = VectorBroadcastRegistry(this, classLoader)
             hooks.install()
@@ -49,6 +49,9 @@ class HookEntry : XposedModule() {
 
     private companion object {
         const val TAG = "VectorBroadcastGuard"
-        const val SUPPORTED_BUILD = "CP2A.260605.016.S948QOPU1BZI9"
+        val SUPPORTED_BUILDS = setOf(
+            "CP2A.260605.016.S948QOPU1BZI9",
+            "CP2A.260605.016.S948QOPU1BZJC",
+        )
     }
 }

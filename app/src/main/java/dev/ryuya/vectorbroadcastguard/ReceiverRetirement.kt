@@ -3,7 +3,7 @@ package dev.ryuya.vectorbroadcastguard
 import android.content.IIntentReceiver
 import android.os.Bundle
 
-/** BZI9's modern queue keeps the active delivery separately from ReceiverList.curBroadcast. */
+/** The reviewed modern queues keep the active delivery separately from ReceiverList.curBroadcast. */
 internal class ReceiverRetirement(loader: ClassLoader, controller: Class<*>) {
     private val queueClass = loader.loadClass("com.android.server.am.BroadcastQueueImpl")
     private val processQueue = loader.loadClass("com.android.server.am.BroadcastProcessQueue")

@@ -26,7 +26,7 @@ internal class VectorBroadcastRegistry(
     private val getBackgroundHandler = resolveBackgroundHandler()
     private val worker: Handler by lazy { getBackgroundHandler.invoke(null) as Handler }
 
-    // This module executes only inside system_server on the verified BZI9 framework.
+    // This module executes only inside system_server on a reviewed Samsung framework.
     @SuppressLint("BlockedPrivateApi")
     private fun resolveBackgroundHandler() =
         loader.loadClass("com.android.internal.os.BackgroundThread")
