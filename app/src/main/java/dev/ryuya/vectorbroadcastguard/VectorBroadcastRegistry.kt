@@ -1,0 +1,130 @@
+package dev.ryuya.vectorbroadcastguard
+
+import android.annotation.SuppressLint
+import android.content.IIntentReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Binder
+import android.os.Handler
+import android.os.IBinder
+import android.os.IInterface
+import android.os.Process
+import android.util.Log
+import io.github.libxposed.api.XposedInterface.ExceptionMode
+import io.github.libxposed.api.XposedModule
+import java.io.FileInputStream
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+
+internal class VectorBroadcastRegistry(
+    private val module: XposedModule,
+    private val loader: ClassLoader,
+) {
+    private val receivers = ConcurrentHashMap<IBinder, VectorReceiverRelay>()
+
+    // Share an Android worker that already belongs to system_server.
+    private val getBackgroundHandler = resolveBackgroundHandler()
+    private val worker: Handler by lazy { getBackgroundHandler.invoke(null) as Handler }
+
+    // This module executes only inside system_server on the verified BZI9 framework.
+    @SuppressLint("BlockedPrivateApi")
+    private fun resolveBackgroundHandler() =
+        loader.loadClass("com.android.internal.os.BackgroundThread")
+            .getDeclaredMethod("getHandler")
+
+    fun hasReceivers(): Boolean = receivers.isNotEmpty()
+
+    fun install() {
+        val controller = loader.loadClass("com.android.server.am.BroadcastController")
+        val register = controller.declaredMethods.single { method ->
+            method.name == "registerReceiverWithFeatureTraced" &&
+                method.returnType == Intent::class.java && method.parameterCount == 9 &&
+                method.parameterTypes[0].name == "android.app.IApplicationThread" &&
+                method.parameterTypes[1] == String::class.java &&
+                method.parameterTypes[4] == IIntentReceiver::class.java &&
+                method.parameterTypes[5] == IntentFilter::class.java
+        }
+        val unregister = controller.getDeclaredMethod(
+            "unregisterReceiverTraced", IIntentReceiver::class.java
+        )
+        val retirement = ReceiverRetirement(loader, controller)
+        val unregisterHook = module.hook(unregister).setId("vector-unregister-receiver")
+            .setExceptionMode(ExceptionMode.PROTECTIVE)
+            .intercept { chain ->
+                val receiver = chain.getArg(0) as? IIntentReceiver
+                val relay = receiver?.let { receivers[it.asBinder()] }
+                    ?: return@intercept chain.proceed()
+                relay.close()
+                // The relay performs Android's normal unregistration as soon as registration ends.
+                null
+            }
+        try {
+            module.hook(register).setId("vector-register-receiver")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val remote = chain.getArg(4) as? IIntentReceiver
+                        ?: return@intercept chain.proceed()
+                    val binder = remote.asBinder()
+                    val appThread = chain.getArg(0) as? IInterface
+                    if (binder is Binder || appThread?.asBinder() !is Binder ||
+                        chain.getArg(1) != "android" || !isVectorCaller()
+                    ) return@intercept chain.proceed()
+
+                    val owner = checkNotNull(chain.thisObject)
+                    val relay = receivers.computeIfAbsent(binder) {
+                        val registration = retirement.Registration(owner)
+                        VectorReceiverRelay(
+                            remote = remote,
+                            worker = worker,
+                            unregister = { retired ->
+                                try {
+                                    registration.unregister(retired) {
+                                        unregister.invoke(owner, retired)
+                                    }
+                                } finally {
+                                    receivers.remove(binder, retired)
+                                }
+                            },
+                            finishAbandoned = registration::finishAbandoned,
+                        )
+                    }
+                    if (!relay.beginRegistration()) return@intercept null
+                    var accepted = false
+                    try {
+                        val args = chain.args.toTypedArray()
+                        args[4] = relay
+                        val result = chain.proceed(args)
+                        accepted = true
+                        result
+                    } finally {
+                        relay.finishRegistration(accepted)
+                    }
+                }
+        } catch (error: Throwable) {
+            unregisterHook.unhook()
+            throw error
+        }
+    }
+
+    private fun isVectorCaller(): Boolean {
+        val uid = Binder.getCallingUid()
+        val pid = Binder.getCallingPid()
+        if ((uid != Process.ROOT_UID && uid != Process.SYSTEM_UID) ||
+            pid <= 0 || pid == Process.myPid()
+        ) return false
+        return try {
+            FileInputStream("/proc/$pid/cmdline").use { stream ->
+                val bytes = ByteArray(64)
+                val count = stream.read(bytes)
+                val end = bytes.indexOf(0)
+                count > 0 && end in 1 until count &&
+                    String(bytes, 0, end, Charsets.US_ASCII) == "vectord"
+            }
+        } catch (_: IOException) {
+            false
+        } catch (error: SecurityException) {
+            Log.w("VectorBroadcastGuard", "Vector caller identity unavailable", error)
+            false
+        }
+    }
+}

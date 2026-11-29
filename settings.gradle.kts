@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "VectorBroadcastGuard"
-include(":app")
+include(":app", ":hidden-api")
