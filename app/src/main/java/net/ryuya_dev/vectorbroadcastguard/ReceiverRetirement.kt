@@ -1,4 +1,4 @@
-package dev.ryuya.vectorbroadcastguard
+package net.ryuya_dev.vectorbroadcastguard
 
 import android.content.IIntentReceiver
 import android.os.Bundle

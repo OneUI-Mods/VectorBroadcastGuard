@@ -1,4 +1,4 @@
-package dev.ryuya.vectorbroadcastguard
+package net.ryuya_dev.vectorbroadcastguard
 
 import android.os.Build
 import android.util.Log

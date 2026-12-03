@@ -1,4 +1,4 @@
-package dev.ryuya.vectorbroadcastguard
+package net.ryuya_dev.vectorbroadcastguard
 
 import android.annotation.SuppressLint
 import android.content.IIntentReceiver

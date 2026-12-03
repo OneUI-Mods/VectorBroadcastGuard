@@ -1,4 +1,4 @@
-package dev.ryuya.vectorbroadcastguard
+package net.ryuya_dev.vectorbroadcastguard
 
 /** Access under the receiver's lock, shared by the AMS call and Binder death callback. */
 internal class ReceiverLifetime {
