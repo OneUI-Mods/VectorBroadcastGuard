@@ -8,16 +8,12 @@ if [ -z "$vector_pid" ] || [ ! -e "/proc/$vector_pid/ns/mnt" ]; then
     exit 2
 fi
 
-if [ "${1:-}" = '--cleanup' ]; then
-    shift
-    for package in "$@"; do
-        case "$package" in
-            *[!a-zA-Z0-9_.]*|*..*|'') continue ;;
-        esac
-        nsenter -t "$vector_pid" -m -- sh -c '
+cleanup_mirrors() {
+    nsenter -t "$vector_pid" -m -- sh -c '
             for marker in /data/app/~~*/"$1"-*/.vector-incfs-guard; do
                 [ -f "$marker" ] || continue
                 directory="${marker%/*}"
+                [ "$directory" = "$2" ] && continue
                 for file in "$directory"/*.apk "$directory"/.*.vector-guard-*; do
                     [ -f "$file" ] && unlink "$file"
                 done
@@ -25,7 +21,16 @@ if [ "${1:-}" = '--cleanup' ]; then
                 rmdir "$directory"
                 echo "Cleaned $1"
             done
-        ' sh "$package" || exit 3
+        ' sh "$1" "$2"
+}
+
+if [ "${1:-}" = '--cleanup' ]; then
+    shift
+    for package in "$@"; do
+        case "$package" in
+            *[!a-zA-Z0-9_.]*|*..*|'') continue ;;
+        esac
+        cleanup_mirrors "$package" '' || exit 3
     done
     exit 0
 fi
@@ -40,12 +45,14 @@ for package in "$@"; do
     [ -n "$paths" ] || continue
 
     module=0
+    current_dir=''
     while IFS= read -r apk; do
         case "$apk" in
             /data/app/*/*/*.apk) ;;
             *) continue ;;
         esac
         case "$apk" in *..*) continue ;; esac
+        [ -n "$current_dir" ] || current_dir="${apk%/*}"
         if unzip -Z -1 "/proc/1/root$apk" 2>/dev/null |
             grep -Eq '^(META-INF/xposed/java_init.list|assets/xposed_init)$'; then
             module=1
@@ -54,6 +61,7 @@ for package in "$@"; do
     done <<EOF
 $paths
 EOF
+    cleanup_mirrors "$package" "$current_dir" || exit 3
     [ "$module" -eq 1 ] || continue
 
     while IFS= read -r apk; do
