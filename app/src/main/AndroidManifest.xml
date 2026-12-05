@@ -1,26 +1,20 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Boot recovery must discover independently installed Vector modules. -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
     <application
         android:allowBackup="false"
         android:label="Vector Broadcast Guard">
         <receiver
             android:name=".InstallRepairReceiver"
             android:directBootAware="true"
+            android:permission="android.permission.MANAGE_USERS"
             android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.PACKAGE_ADDED" />
-                <action android:name="android.intent.action.PACKAGE_REPLACED" />
-                <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
-                <data android:scheme="package" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="net.ryuya_dev.vectorbroadcastguard.REPAIR" />
+                <action android:name="net.ryuya_dev.vectorbroadcastguard.CLEANUP" />
             </intent-filter>
         </receiver>
     </application>

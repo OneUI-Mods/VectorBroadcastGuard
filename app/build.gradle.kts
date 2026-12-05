@@ -13,8 +13,8 @@ android {
         applicationId = "net.ryuya_dev.vectorbroadcastguard"
         minSdk = 37
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.0"
+        versionCode = 15
+        versionName = "0.2.10"
     }
 
     buildFeatures { buildConfig = true }

@@ -1,24 +1,31 @@
 package net.ryuya_dev.vectorbroadcastguard
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Process
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
-import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
 class HookEntry : XposedModule() {
     private var loader: ClassLoader? = null
     private var registry: VectorBroadcastRegistry? = null
+    private var watcher: PackageUpdateWatcher? = null
 
-    override fun onSystemServerStarting(param: SystemServerStartingParam) {
-        install(param.classLoader)
+    override fun onPackageReady(param: PackageReadyParam) {
+        if (param.packageName == "android" && Process.myUid() == Process.SYSTEM_UID && loader == null) {
+            install(param.classLoader)
+        }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         val classLoader = loader ?: return false
         // Android may still hold one of our receivers. Keep its original hooks until it retires.
-        if (registry?.hasReceivers() != false) return false
+        if (watcher != null || registry?.hasReceivers() == true) return false
         param.setSavedInstanceState(classLoader)
         return true
     }
@@ -32,12 +39,27 @@ class HookEntry : XposedModule() {
         }
     }
 
+    @SuppressLint("BlockedPrivateApi")
     private fun install(classLoader: ClassLoader): Boolean {
-        if (Build.VERSION.SDK_INT != 37 || Build.DISPLAY !in SUPPORTED_BUILDS) return false
+        Log.i(TAG, "System-server entry sdk=${Build.VERSION.SDK_INT} build=${Build.DISPLAY}")
+        if (Build.VERSION.SDK_INT != 37 || Build.DEVICE != "m3q") return false
         return runCatching {
+            val activityThreadClass = classLoader.loadClass("android.app.ActivityThread")
+            val activityThread = activityThreadClass.getDeclaredMethod("currentActivityThread").invoke(null)
+            val systemContext = activityThreadClass.getDeclaredMethod("getSystemContext")
+                .invoke(activityThread) as Context
+            val backgroundThread = classLoader.loadClass("com.android.internal.os.BackgroundThread")
+            val worker = backgroundThread.getDeclaredMethod("getHandler").invoke(null) as Handler
+            val packageWatcher = PackageUpdateWatcher(systemContext, worker).apply { register() }
             val hooks = VectorBroadcastRegistry(this, classLoader)
-            hooks.install()
+            try {
+                hooks.install()
+            } catch (error: Throwable) {
+                packageWatcher.run()
+                throw error
+            }
             registry = hooks
+            watcher = packageWatcher
             loader = classLoader
             Log.i(TAG, "Vector receiver lifecycle hook ready build=${BuildConfig.VERSION_CODE}")
             true
@@ -49,9 +71,5 @@ class HookEntry : XposedModule() {
 
     private companion object {
         const val TAG = "VectorBroadcastGuard"
-        val SUPPORTED_BUILDS = setOf(
-            "CP2A.260605.016.S948QOPU1BZI9",
-            "CP2A.260605.016.S948QOPU1BZJC",
-        )
     }
 }

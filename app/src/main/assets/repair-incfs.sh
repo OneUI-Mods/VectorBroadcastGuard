@@ -30,7 +30,10 @@ if [ "${1:-}" = '--cleanup' ]; then
         case "$package" in
             *[!a-zA-Z0-9_.]*|*..*|'') continue ;;
         esac
+        # A delayed removal broadcast must not erase a newer installation.
+        [ -n "$(pm path "$package" 2>/dev/null | sed -n 's/^package://p')" ] && continue
         cleanup_mirrors "$package" '' || exit 3
+        echo "Removed $package"
     done
     exit 0
 fi
