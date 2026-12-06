@@ -42,7 +42,8 @@ class HookEntry : XposedModule() {
     @SuppressLint("BlockedPrivateApi")
     private fun install(classLoader: ClassLoader): Boolean {
         Log.i(TAG, "System-server entry sdk=${Build.VERSION.SDK_INT} build=${Build.DISPLAY}")
-        if (Build.VERSION.SDK_INT != 37 || Build.DEVICE != "m3q") return false
+        // 機種名・単一SDK縛りは廃止し、Android 16+ で DexKit／ランタイム契約検証により安全に適用する。
+        if (Build.VERSION.SDK_INT < 36) return false
         return runCatching {
             val activityThreadClass = classLoader.loadClass("android.app.ActivityThread")
             val activityThread = activityThreadClass.getDeclaredMethod("currentActivityThread").invoke(null)
