@@ -17,5 +17,9 @@
                 <action android:name="net.ryuya_dev.vectorbroadcastguard.CLEANUP" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name=".DexKitProvider"
+            android:authorities="${applicationId}.dexkit"
+            android:exported="true" />
     </application>
 </manifest>

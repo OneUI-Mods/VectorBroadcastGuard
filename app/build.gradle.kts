@@ -13,8 +13,8 @@ android {
         applicationId = "net.ryuya_dev.vectorbroadcastguard"
         minSdk = 37
         targetSdk = 37
-        versionCode = 15
-        versionName = "0.2.10"
+        versionCode = 16
+        versionName = "0.2.11"
     }
 
     buildFeatures { buildConfig = true }
@@ -28,5 +28,6 @@ android {
 dependencies {
     compileOnly(project(":hidden-api"))
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("org.luckypray:dexkit:2.3.0")
     testImplementation("junit:junit:4.13.2")
 }

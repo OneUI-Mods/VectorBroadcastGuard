@@ -35,7 +35,9 @@ internal class VectorBroadcastRegistry(
     fun hasReceivers(): Boolean = receivers.isNotEmpty()
 
     fun install() {
-        val controller = loader.loadClass("com.android.server.am.BroadcastController")
+        val controllerName = BroadcastDexResolvers.resolveController()?.controllerClass
+            ?: "com.android.server.am.BroadcastController"
+        val controller = loader.loadClass(controllerName)
         val register = controller.declaredMethods.single { method ->
             method.name == "registerReceiverWithFeatureTraced" &&
                 method.returnType == Intent::class.java && method.parameterCount == 9 &&

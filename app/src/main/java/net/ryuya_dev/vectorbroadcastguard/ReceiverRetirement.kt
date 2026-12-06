@@ -5,12 +5,13 @@ import android.os.Bundle
 
 /** The reviewed modern queues keep the active delivery separately from ReceiverList.curBroadcast. */
 internal class ReceiverRetirement(loader: ClassLoader, controller: Class<*>) {
-    private val queueClass = loader.loadClass("com.android.server.am.BroadcastQueueImpl")
-    private val processQueue = loader.loadClass("com.android.server.am.BroadcastProcessQueue")
-    private val record = loader.loadClass("com.android.server.am.BroadcastRecord")
-    private val filter = loader.loadClass("com.android.server.am.BroadcastFilter")
-    private val list = loader.loadClass("com.android.server.am.ReceiverList")
-    private val process = loader.loadClass("com.android.server.am.ProcessRecord")
+    private val dex = BroadcastDexResolvers.resolveRetirement()
+    private val queueClass = loader.loadClass(dex?.queueClass ?: "com.android.server.am.BroadcastQueueImpl")
+    private val processQueue = loader.loadClass(dex?.processQueueClass ?: "com.android.server.am.BroadcastProcessQueue")
+    private val record = loader.loadClass(dex?.recordClass ?: "com.android.server.am.BroadcastRecord")
+    private val filter = loader.loadClass(dex?.filterClass ?: "com.android.server.am.BroadcastFilter")
+    private val list = loader.loadClass(dex?.receiverListClass ?: "com.android.server.am.ReceiverList")
+    private val process = loader.loadClass(dex?.processRecordClass ?: "com.android.server.am.ProcessRecord")
     private val service = controller.getField("mService")
     private val queue = controller.getField("mBroadcastQueue")
     private val registeredReceivers = controller.getField("mRegisteredReceivers")
