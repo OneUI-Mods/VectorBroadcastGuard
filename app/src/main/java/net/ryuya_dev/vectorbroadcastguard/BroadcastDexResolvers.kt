@@ -9,6 +9,7 @@ import org.luckypray.dexkit.DexKitBridge
 internal object BroadcastDexResolvers {
     const val FEATURE_CONTROLLER = "broadcast_controller"
     const val FEATURE_RETIREMENT = "broadcast_retirement"
+    val ALL_FEATURES = setOf(FEATURE_CONTROLLER, FEATURE_RETIREMENT)
 
     data class ControllerBindings(val controllerClass: String)
 

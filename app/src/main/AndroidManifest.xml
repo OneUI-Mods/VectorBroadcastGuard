@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application
+        android:name=".VectorGuardApp"
         android:allowBackup="false"
         android:label="Vector Broadcast Guard">
         <receiver
@@ -9,17 +10,20 @@
             android:permission="android.permission.MANAGE_USERS"
             android:exported="true">
             <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
             <intent-filter>
                 <action android:name="net.ryuya_dev.vectorbroadcastguard.REPAIR" />
                 <action android:name="net.ryuya_dev.vectorbroadcastguard.CLEANUP" />
+                <action android:name="net.ryuya_dev.vectorbroadcastguard.RESET_CRASH_GUARD" />
             </intent-filter>
         </receiver>
         <provider
             android:name=".DexKitProvider"
             android:authorities="${applicationId}.dexkit"
+            android:directBootAware="true"
             android:exported="true" />
     </application>
 </manifest>
