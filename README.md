@@ -2,24 +2,48 @@
 
 [日本語](README.md) · [English](README.en.md)
 
-公式Vectorのブロードキャスト受信側が切断されたとき、Androidに残った受信登録を整理するlibxposedモジュールです。アプリのインストールや更新などで、切断済みの受信側への配信がAndroidのシステムプロセスに例外を起こす問題を防ぎます。
+Vector Broadcast Guard は、公式 Vector 向けのヘッドレス libxposed モジュールです。切断済みのブロードキャスト受信登録を整理し、ADB の差分インストール後も Vector デーモンからモジュール APK を参照できるようにします。Vector 本体は変更しません。
 
-ADBの差分インストールでVectorのデーモンから見えなくなったモジュールAPKを、root権限でVector側のマウント空間へ複製します。Vector本体は変更しません。システム側でアプリ更新を検知してGuardへ明示的に通知し、通常の全体更新では複製を掃除します。ソフトリブート後もデーモンが残る場合は複製を維持します。複製した内容は元のAPKと照合し、モジュールの完全削除時には複製も消します。
+## 主な機能
+
+- **受信登録の整理** — Vector の受信側が切断されると、Android に残った登録を解除します。アプリのインストールや更新時に、切断済みの受信側への配信が原因でシステムプロセスに例外が発生するのを防ぎます。
+- **APK の複製と照合** — システム側でアプリのインストールや更新を検知し、Guard に通知します。ADB の差分インストールで Vector デーモンから見えなくなったモジュール APK を、root 権限でデーモンのマウント名前空間に複製し、元の APK と照合します。
+- **複製の維持と削除** — ソフトリブート後もデーモンが動作していれば複製を維持します。通常の全体更新時やモジュールの完全削除時には、不要になった複製を削除します。
+
+更新直後にホットリロードできるかどうかは、各モジュールの対応状況にも依存します。
 
 ## 対応環境
 
-- Android 17（API 37）以降
-- 公式Vector（libxposed API 102）
-
-機種名や単一ビルドへの固定制限はありません。機能別のDexKit解析と永続キャッシュにより、対象メソッドの構造を確認できた機能だけを安全に有効化します。OSやファームウェアの更新時だけ再解析を行い、通常起動時はキャッシュを利用して軽量に動作します。個々のモジュールが更新直後に必ずホットリロードされるかは、各モジュールの対応状況にも依存します。
+- Android 17（API 37）以降、`arm64-v8a`（`minSdk = 37`、`targetSdk = 37`）
+- 公式 Vector（libxposed API 102）
+- 対象スコープはシステムフレームワーク（`system`）
+- 差分インストール時の APK 複製には root 権限が必要です。
 
 ## インストール
 
-1. Releasesから署名済みAPKをインストールします。
-2. Vectorのモジュール一覧で「Vector Broadcast Guard」を有効にし、システムフレームワーク（`system`）に適用します。
-3. ソフトリブートしてシステムフレームワークに読み込ませます。
-4. KernelSUで「Vector Broadcast Guard」にroot権限を許可します。これは差分APKの複製に必要です。
+1. [OneUI Mods Manager](https://github.com/OneUI-Mods/OneUIModsManager) または [Releases](https://github.com/OneUI-Mods/VectorBroadcastGuard/releases) から署名済みのリリース APK をインストールします。
+2. Vector のモジュール一覧で **Vector Broadcast Guard** を有効にし、システムフレームワーク（`system`）に適用します。
+3. ソフトリブートしてシステムフレームワークにモジュールを読み込ませます。
+4. KernelSU などで **Vector Broadcast Guard** に root 権限を許可します。
+
+## 互換性とブートループ保護
+
+**機能別の DexKit 解析** — 特定の機種名や単一のビルドに制限せず、対象メソッドの構造を確認できた機能だけを有効にします。通常起動時は永続キャッシュを再利用し、OS・ファームウェア・モジュールの更新などでキャッシュが無効になった場合にだけ再解析します。
+
+**ブートループ保護** — `SystemServerCrashGuard` は `system_server` の起動状態を永続化し、起動 50 秒後に正常起動を記録します。この記録前に 3 回連続で終了し、起動間隔がいずれも 600 秒以内なら、次の起動からフック登録を自動的に抑止します。モジュールのバージョン、OS の `Build.FINGERPRINT`、リセット世代（`resetEpoch`）のいずれかが更新されると、抑止は自動的に解除されます。
 
 ## ビルド
 
-`./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease` でテスト、Lint、未署名APKのビルドを実行できます。`tools/build-release.sh` はローカルの鍵で署名済みAPKを作ります。
+リリース APK は R8 で DEX とリソースを縮小し、ネイティブライブラリを `arm64-v8a` に限定しています。これにより、APK サイズとシステムプロセスに常駐する DEX のメモリ使用量を削減します。
+
+単体テストと Lint を実行し、未署名のリリース APK をビルドします。
+
+```sh
+./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+```
+
+ローカルの鍵で署名した APK を作る場合は、同じテストとビルドに加えて署名と検証も行う次のスクリプトを実行します。
+
+```sh
+tools/build-release.sh
+```

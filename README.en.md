@@ -2,24 +2,48 @@
 
 [日本語](README.md) · [English](README.en.md)
 
-A libxposed module that cleans up stale Android broadcast receiver registrations left behind when an official Vector receiver disconnects. This prevents exceptions in the Android system process when broadcasts are delivered to disconnected receivers during app installs or updates.
+Vector Broadcast Guard is a headless libxposed module for official Vector. It cleans up stale broadcast receiver registrations and keeps module APKs visible to the Vector daemon after ADB incremental installs. It leaves Vector itself unchanged.
 
-When an ADB incremental install makes a module APK invisible to Vector's daemon, Vector Broadcast Guard uses root to mirror the APK into Vector's mount namespace without modifying Vector itself. A system-side package watcher notifies the module on app updates, cleans up mirrors on normal full updates, keeps mirrors across soft reboots when the daemon remains alive, verifies mirrored files against the original APK, and removes mirrors on complete uninstall.
+## Features
 
-## Compatibility
+- **Receiver cleanup** — When a Vector receiver disconnects, Guard removes its stale Android registration. This prevents exceptions in the system process when Android tries to deliver broadcasts to disconnected receivers during app installs or updates.
+- **APK mirroring and verification** — A system-side watcher notifies Guard when apps are installed or updated. If an ADB incremental install makes a module APK invisible to the Vector daemon, Guard uses root access to mirror the APK into the daemon's mount namespace and verifies the copy against the original.
+- **Mirror retention and cleanup** — Guard keeps mirrors across soft reboots if the daemon stays alive. It removes obsolete copies on normal full updates and when a module is completely uninstalled.
 
-- Android 17 (API 37) or later
+Whether a module can hot reload immediately after an update also depends on the module itself.
+
+## Requirements
+
+- Android 17 (API 37) or later on `arm64-v8a` (`minSdk = 37`, `targetSdk = 37`)
 - Official Vector (libxposed API 102)
-
-No hardcoded device model or single-build restrictions apply. Per-feature DexKit resolution with persistent caching verifies target method structures before enabling each hook, re-analyzing only after OS or firmware updates so normal startups stay lightweight. Whether an individual module hot reloads immediately after an update also depends on that module.
+- Scope set to the system framework (`system`)
+- Root access is required to mirror APKs after incremental installs.
 
 ## Installation
 
-1. Install the signed APK from Releases.
-2. Enable **Vector Broadcast Guard** in Vector and scope it to the system framework (`system`).
+1. Install the signed release APK from [OneUI Mods Manager](https://github.com/OneUI-Mods/OneUIModsManager) or [Releases](https://github.com/OneUI-Mods/VectorBroadcastGuard/releases).
+2. Enable **Vector Broadcast Guard** in Vector's module list and apply it to the system framework (`system`).
 3. Perform a soft reboot so the system framework loads the module.
-4. Grant root permission to **Vector Broadcast Guard** in KernelSU (required to mirror incremental APKs).
+4. Grant root access to **Vector Broadcast Guard** in KernelSU or another root manager.
+
+## Compatibility and bootloop protection
+
+**Per-feature DexKit analysis** — Guard checks the structure of the target methods for each feature and enables only features that pass these checks. There are no restrictions tied to a specific device model or build. Normal startups reuse a persistent cache. Guard repeats the analysis only when the cache becomes invalid, such as after an OS, firmware, or module update.
+
+**Bootloop protection** — `SystemServerCrashGuard` persists the startup state of `system_server` and marks it healthy 50 seconds after startup. If it exits before that point three times in a row and each restart occurs within 600 seconds of the previous start, Guard automatically skips hook registration from the next startup onward. Hook registration resumes automatically when the module version or OS build fingerprint (`Build.FINGERPRINT`) changes, or when the reset counter (`resetEpoch`) increases.
 
 ## Build
 
-Run `./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease` to run tests, lint, and build an unsigned release APK. `tools/build-release.sh` builds a signed APK using your local signing key.
+Release builds use R8 to shrink DEX code and resources and include native libraries only for `arm64-v8a`. This reduces APK size and the memory occupied by resident DEX code in the system process.
+
+Run unit tests and lint, then build an unsigned release APK.
+
+```sh
+./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+```
+
+To produce an APK signed with a local key, run the following script. It performs the same checks and build, then signs and verifies the APK.
+
+```sh
+tools/build-release.sh
+```
