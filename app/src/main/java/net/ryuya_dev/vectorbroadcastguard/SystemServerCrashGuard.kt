@@ -5,16 +5,15 @@ import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
 import android.util.Log
+import dev.ryuya.xposedkit.CrashGuardPolicy
+import dev.ryuya.xposedkit.CrashGuardState
+import dev.ryuya.xposedkit.CrashGuardStorage
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.util.Properties
 
 /**
  * system_server 向けブートループ防止ガード。
  *
- * /data/system/vectorbroadcastguard_crash_guard.properties へ一時ファイル＋fd.sync()＋原子リネームで
- * 起動状態を永続化し、600 秒以内に 3 回連続で健全化（起動 50 秒後の markHealthy）前に終了した場合は
+ * 起動 50 秒後の正常確認前に 3 回連続で終了し、各試行の間隔が 600 秒以内なら、
  * 次回以降のフック登録を自動抑止する。
  * モジュール版更新・Build.FINGERPRINT 更新・RemotePreferences の resetEpoch 更新で自動解除する。
  */
@@ -27,7 +26,7 @@ internal class SystemServerCrashGuard(
     private val clock: () -> Long = System::currentTimeMillis,
     private val warnLogger: (String, Throwable?) -> Unit = ::defaultWarnLog,
 ) {
-    /** 永続化されるクラッシュ保護状態。 */
+    /** 既存の呼び出し側に返すクラッシュ保護状態。 */
     internal data class GuardState(
         val moduleVersion: Int,
         val fingerprint: String,
@@ -47,150 +46,80 @@ internal class SystemServerCrashGuard(
      */
     @Synchronized
     fun beginAttempt(remoteResetEpoch: Long = 0L): Boolean {
-        val now = clock()
-        val previous = readState()
-        val versionChanged = previous != null && previous.moduleVersion != moduleVersion
-        val fingerprintChanged = previous != null && previous.fingerprint != fingerprint
-        val resetChanged = previous != null && remoteResetEpoch > previous.resetEpoch
+        val previous = readKitState()
         val effectiveEpoch = maxOf(remoteResetEpoch, previous?.resetEpoch ?: 0L)
-
-        if (previous == null || versionChanged || fingerprintChanged || resetChanged) {
-            val fresh = GuardState(
-                moduleVersion = moduleVersion,
-                fingerprint = fingerprint,
-                resetEpoch = effectiveEpoch,
-                pending = true,
-                consecutiveFailures = 0,
-                lastAttemptMs = now,
-                blocked = false,
-                lastHealthyMs = 0L,
-            )
-            writeState(fresh)
-            return true
-        }
-
-        if (previous.blocked) {
-            return false
-        }
-
-        if (previous.pending) {
-            val withinWindow = now >= previous.lastAttemptMs && (now - previous.lastAttemptMs) <= windowMs
-            val nextFailures = if (withinWindow) previous.consecutiveFailures + 1 else 0
-            if (nextFailures >= maxConsecutiveFailures) {
-                val blockedState = previous.copy(
-                    resetEpoch = effectiveEpoch,
-                    pending = false,
-                    consecutiveFailures = nextFailures,
-                    lastAttemptMs = now,
-                    blocked = true,
-                )
-                writeState(blockedState)
-                warnLogger(
-                    "CRASH_GUARD_BLOCKED failures=$nextFailures windowMs=$windowMs version=$moduleVersion",
-                    null,
-                )
-                return false
-            }
-            val retryState = previous.copy(
-                resetEpoch = effectiveEpoch,
-                pending = true,
-                consecutiveFailures = nextFailures,
-                lastAttemptMs = now,
-                blocked = false,
-            )
-            writeState(retryState)
-            return true
-        }
-
-        val nextAttempt = previous.copy(
+        // 連続失敗の判定期間は、従来どおり直前の試行から数える。
+        val current = previous?.copy(windowStartAtMs = previous.lastAttemptAtMs) ?: CrashGuardState()
+        val (allowed, next) = CrashGuardPolicy.evaluateBegin(
+            current = current,
+            moduleVersion = moduleVersion,
+            scopeSignature = fingerprint,
             resetEpoch = effectiveEpoch,
-            pending = true,
-            lastAttemptMs = now,
-            blocked = false,
+            nowMs = clock(),
+            maxStrikes = maxConsecutiveFailures + 1,
+            strikeWindowMs = windowMs,
         )
-        writeState(nextAttempt)
-        return true
+        if (!allowed) return false
+        if (!writeState(next)) return true
+
+        // ライブラリは上限に達した試行自体を許可するが、ここではその回から抑止する。
+        if (next.disabled) {
+            warnLogger(
+                "CRASH_GUARD_BLOCKED failures=$maxConsecutiveFailures windowMs=$windowMs version=$moduleVersion",
+                null,
+            )
+        }
+        return !next.disabled
     }
 
     /** 起動後 50 秒経過しシステムが安定稼働したことを記録する。 */
     @Synchronized
     fun markHealthy() {
-        val now = clock()
-        val previous = readState()
-        val healthy = GuardState(
-            moduleVersion = moduleVersion,
-            fingerprint = fingerprint,
-            resetEpoch = previous?.resetEpoch ?: 0L,
-            pending = false,
-            consecutiveFailures = 0,
-            lastAttemptMs = previous?.lastAttemptMs ?: now,
-            blocked = false,
-            lastHealthyMs = now,
-        )
-        writeState(healthy)
+        val previous = readKitState()
+        writeState(CrashGuardPolicy.evaluateHealthy(moduleVersion, fingerprint, previous?.resetEpoch ?: 0L))
     }
 
-    /** ホットリロード移行時に進行中フラグのみを安全に解除し、誤カウントを防ぐ。 */
+    /** ホットリロード直後の再試行で失敗回数が増えないよう、進行中の試行を差し引く。 */
     @Synchronized
     fun clearPendingForHotReload() {
-        val previous = readState() ?: return
-        if (!previous.pending) return
-        writeState(previous.copy(pending = false))
+        val kit = readKitState() ?: return
+        if (!kit.disabled && kit.strikes > 0) {
+            writeState(kit.copy(strikes = kit.strikes - 1))
+        }
     }
 
-    /** 現在の永続化状態を読み取る（読み込み不可時は null）。 */
+    /** 進行中の試行を失敗回数に含めず、従来の形式で状態を返す。 */
     @Synchronized
     fun readState(): GuardState? {
-        if (!stateFile.isFile) return null
-        return try {
-            val props = Properties()
-            FileInputStream(stateFile).use { props.load(it) }
-            GuardState(
-                moduleVersion = props.getProperty(PROP_MODULE_VERSION)?.toIntOrNull() ?: return null,
-                fingerprint = props.getProperty(PROP_FINGERPRINT) ?: return null,
-                resetEpoch = props.getProperty(PROP_RESET_EPOCH)?.toLongOrNull() ?: 0L,
-                pending = props.getProperty(PROP_PENDING)?.toBooleanStrictOrNull() ?: false,
-                consecutiveFailures = props.getProperty(PROP_CONSECUTIVE_FAILURES)?.toIntOrNull() ?: 0,
-                lastAttemptMs = props.getProperty(PROP_LAST_ATTEMPT_MS)?.toLongOrNull() ?: 0L,
-                blocked = props.getProperty(PROP_BLOCKED)?.toBooleanStrictOrNull() ?: false,
-                lastHealthyMs = props.getProperty(PROP_LAST_HEALTHY_MS)?.toLongOrNull() ?: 0L,
-            )
-        } catch (error: Throwable) {
-            warnLogger("CRASH_GUARD_READ_FAILED path=${stateFile.path}", error)
-            null
-        }
+        val kit = readKitState() ?: return null
+        return GuardState(
+            moduleVersion = kit.moduleVersion,
+            fingerprint = kit.scopeSignature,
+            resetEpoch = kit.resetEpoch,
+            pending = !kit.disabled && kit.strikes > 0,
+            consecutiveFailures = if (kit.disabled) maxConsecutiveFailures else (kit.strikes - 1).coerceAtLeast(0),
+            lastAttemptMs = kit.lastAttemptAtMs,
+            blocked = kit.disabled,
+            lastHealthyMs = 0L,
+        )
     }
 
-    private fun writeState(state: GuardState) {
-        val temp = File("${stateFile.path}.tmp")
-        try {
-            stateFile.parentFile?.let { parent ->
-                if (!parent.exists()) parent.mkdirs()
-            }
-            val props = Properties().apply {
-                setProperty(PROP_MODULE_VERSION, state.moduleVersion.toString())
-                setProperty(PROP_FINGERPRINT, state.fingerprint)
-                setProperty(PROP_RESET_EPOCH, state.resetEpoch.toString())
-                setProperty(PROP_PENDING, state.pending.toString())
-                setProperty(PROP_CONSECUTIVE_FAILURES, state.consecutiveFailures.toString())
-                setProperty(PROP_LAST_ATTEMPT_MS, state.lastAttemptMs.toString())
-                setProperty(PROP_BLOCKED, state.blocked.toString())
-                setProperty(PROP_LAST_HEALTHY_MS, state.lastHealthyMs.toString())
-            }
-            FileOutputStream(temp).use { out ->
-                props.store(out, "VectorBroadcastGuard SystemServerCrashGuard")
-                out.flush()
-                out.fd.sync()
-            }
-            if (!temp.renameTo(stateFile)) {
-                temp.delete()
-                warnLogger("CRASH_GUARD_RENAME_FAILED path=${stateFile.path}", null)
-            }
-        } catch (error: Throwable) {
-            runCatching { temp.delete() }
-            warnLogger("CRASH_GUARD_WRITE_FAILED path=${stateFile.path}", error)
-        }
+    private fun readKitState(): CrashGuardState? {
+        if (!stateFile.isFile) return null
+        return CrashGuardStorage.read(
+            stateFile,
+            signatureKey = PROP_FINGERPRINT,
+            onWarn = { msg, err -> warnLogger("CRASH_GUARD_READ_FAILED path=${stateFile.path} $msg", err) },
+        )
     }
+
+    private fun writeState(state: CrashGuardState): Boolean =
+        CrashGuardStorage.write(
+            stateFile,
+            state,
+            signatureKey = PROP_FINGERPRINT,
+            onWarn = { msg, err -> warnLogger("CRASH_GUARD_WRITE_FAILED path=${stateFile.path} $msg", err) },
+        )
 
     companion object {
         private const val TAG = "VectorBroadcastGuard"
@@ -198,18 +127,11 @@ internal class SystemServerCrashGuard(
         const val REMOTE_GROUP = "crash_guard"
         const val LOCAL_PREFS_NAME = "crash_guard_control"
         const val KEY_RESET_EPOCH = "reset_epoch"
-        const val WINDOW_MS = 600_000L
-        const val MAX_CONSECUTIVE_FAILURES = 3
-        const val HEALTHY_DELAY_MS = 50_000L
+        const val WINDOW_MS = CrashGuardPolicy.DEFAULT_STRIKE_WINDOW_MS
+        const val MAX_CONSECUTIVE_FAILURES = CrashGuardPolicy.DEFAULT_MAX_STRIKES
+        const val HEALTHY_DELAY_MS = CrashGuardPolicy.DEFAULT_SYSTEM_HEALTHY_DELAY_MS
 
-        private const val PROP_MODULE_VERSION = "module_version"
         private const val PROP_FINGERPRINT = "fingerprint"
-        private const val PROP_RESET_EPOCH = "reset_epoch"
-        private const val PROP_PENDING = "pending"
-        private const val PROP_CONSECUTIVE_FAILURES = "consecutive_failures"
-        private const val PROP_LAST_ATTEMPT_MS = "last_attempt_ms"
-        private const val PROP_BLOCKED = "blocked"
-        private const val PROP_LAST_HEALTHY_MS = "last_healthy_ms"
 
         val default: SystemServerCrashGuard by lazy { SystemServerCrashGuard() }
 

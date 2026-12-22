@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.IInterface
 import android.os.Process
 import android.util.Log
+import dev.ryuya.xposedkit.InlineDeoptimizer
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import java.io.FileInputStream
@@ -105,6 +106,19 @@ internal class VectorBroadcastRegistry(
         } catch (error: Throwable) {
             unregisterHook.unhook()
             throw error
+        }
+
+        // 両フックの登録後にリフレクションだけで最適化を解除し、失敗しても登録を維持する。
+        runCatching {
+            InlineDeoptimizer.deoptimizeClasses(
+                module,
+                controller,
+                onError = { member, error ->
+                    Log.w("VectorBroadcastGuard", "最適化解除に失敗しました: $member", error)
+                },
+            )
+        }.onFailure { error ->
+            Log.w("VectorBroadcastGuard", "最適化解除に失敗しました: $controllerName", error)
         }
     }
 

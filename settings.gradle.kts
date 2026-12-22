@@ -11,6 +11,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven { url = uri("https://raw.githubusercontent.com/Android-Mods-Tools/xposed-runtime-kit/maven") }
     }
 }
 
