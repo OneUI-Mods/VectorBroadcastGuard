@@ -10,6 +10,8 @@ import android.os.IBinder
 import android.os.IInterface
 import android.os.Process
 import android.util.Log
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.HotReloadGate
 import dev.ryuya.xposedkit.InlineDeoptimizer
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
@@ -20,14 +22,15 @@ import java.util.concurrent.ConcurrentHashMap
 internal class VectorBroadcastRegistry(
     private val module: XposedModule,
     private val loader: ClassLoader,
+    private val hotReloadGate: HotReloadGate = HotReloadGate(),
 ) {
     private val receivers = ConcurrentHashMap<IBinder, VectorReceiverRelay>()
 
-    // Share an Android worker that already belongs to system_server.
+    // system_server が管理しているバックグラウンドスレッドを共有する。
     private val getBackgroundHandler = resolveBackgroundHandler()
     private val worker: Handler by lazy { getBackgroundHandler.invoke(null) as Handler }
 
-    // This module executes only inside system_server on a reviewed Samsung framework.
+    // system_server 内の非公開 API を参照する。
     @SuppressLint("BlockedPrivateApi")
     private fun resolveBackgroundHandler() =
         loader.loadClass("com.android.internal.os.BackgroundThread")
@@ -35,7 +38,7 @@ internal class VectorBroadcastRegistry(
 
     fun hasReceivers(): Boolean = receivers.isNotEmpty()
 
-    fun install() {
+    fun install(transaction: HookTransaction) {
         val controllerName = BroadcastDexResolvers.resolveController()?.controllerClass
             ?: "com.android.server.am.BroadcastController"
         val controller = loader.loadClass(controllerName)
@@ -51,62 +54,65 @@ internal class VectorBroadcastRegistry(
             "unregisterReceiverTraced", IIntentReceiver::class.java
         )
         val retirement = ReceiverRetirement(loader, controller)
-        val unregisterHook = module.hook(unregister).setId("vector-unregister-receiver")
-            .setExceptionMode(ExceptionMode.PROTECTIVE)
-            .intercept { chain ->
-                val receiver = chain.getArg(0) as? IIntentReceiver
-                val relay = receiver?.let { receivers[it.asBinder()] }
-                    ?: return@intercept chain.proceed()
-                relay.close()
-                // The relay performs Android's normal unregistration as soon as registration ends.
-                null
-            }
-        try {
+        transaction.addHook(
+            module.hook(unregister).setId("vector-unregister-receiver")
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    hotReloadGate.invoke(chain) {
+                        val receiver = chain.getArg(0) as? IIntentReceiver
+                        val relay = receiver?.let { receivers[it.asBinder()] }
+                            ?: return@invoke chain.proceed()
+                        // 登録処理が終わり次第、リレーが通常の登録解除を行う。
+                        relay.close()
+                        null
+                    }
+                },
+        )
+        transaction.addHook(
             module.hook(register).setId("vector-register-receiver")
                 .setExceptionMode(ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val remote = chain.getArg(4) as? IIntentReceiver
-                        ?: return@intercept chain.proceed()
-                    val binder = remote.asBinder()
-                    val appThread = chain.getArg(0) as? IInterface
-                    if (binder is Binder || appThread?.asBinder() !is Binder ||
-                        chain.getArg(1) != "android" || !isVectorCaller()
-                    ) return@intercept chain.proceed()
+                    hotReloadGate.invoke(chain) {
+                        val remote = chain.getArg(4) as? IIntentReceiver
+                            ?: return@invoke chain.proceed()
+                        val binder = remote.asBinder()
+                        val appThread = chain.getArg(0) as? IInterface
+                        if (binder is Binder || appThread?.asBinder() !is Binder ||
+                            chain.getArg(1) != "android" || !isVectorCaller()
+                        ) return@invoke chain.proceed()
 
-                    val owner = checkNotNull(chain.thisObject)
-                    val relay = receivers.computeIfAbsent(binder) {
-                        val registration = retirement.Registration(owner)
-                        VectorReceiverRelay(
-                            remote = remote,
-                            worker = worker,
-                            unregister = { retired ->
-                                try {
-                                    registration.unregister(retired) {
-                                        unregister.invoke(owner, retired)
+                        val owner = checkNotNull(chain.thisObject)
+                        val relay = receivers.computeIfAbsent(binder) {
+                            val registration = retirement.Registration(owner)
+                            VectorReceiverRelay(
+                                remote = remote,
+                                worker = worker,
+                                unregister = { retired ->
+                                    try {
+                                        registration.unregister(retired) {
+                                            unregister.invoke(owner, retired)
+                                        }
+                                    } finally {
+                                        receivers.remove(binder, retired)
                                     }
-                                } finally {
-                                    receivers.remove(binder, retired)
-                                }
-                            },
-                            finishAbandoned = registration::finishAbandoned,
-                        )
+                                },
+                                finishAbandoned = registration::finishAbandoned,
+                            )
+                        }
+                        if (!relay.beginRegistration()) return@invoke null
+                        var accepted = false
+                        try {
+                            val args = chain.args.toTypedArray()
+                            args[4] = relay
+                            val result = chain.proceed(args)
+                            accepted = true
+                            result
+                        } finally {
+                            relay.finishRegistration(accepted)
+                        }
                     }
-                    if (!relay.beginRegistration()) return@intercept null
-                    var accepted = false
-                    try {
-                        val args = chain.args.toTypedArray()
-                        args[4] = relay
-                        val result = chain.proceed(args)
-                        accepted = true
-                        result
-                    } finally {
-                        relay.finishRegistration(accepted)
-                    }
-                }
-        } catch (error: Throwable) {
-            unregisterHook.unhook()
-            throw error
-        }
+                },
+        )
 
         // 両フックの登録後にリフレクションだけで最適化を解除し、失敗しても登録を維持する。
         runCatching {

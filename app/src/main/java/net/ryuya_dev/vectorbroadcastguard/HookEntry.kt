@@ -6,9 +6,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Process
 import android.util.Log
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.HotReloadGate
+import dev.ryuya.xposedkit.PendingOldHooks
+import dev.ryuya.xposedkit.ProcessGuards
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
 /**
@@ -18,32 +23,35 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
  * および DexFeatureCache の非同期キャッシュ解決（同期 IPC 回避）を統合管理する。
  */
 class HookEntry : XposedModule() {
-    private var loader: ClassLoader? = null
-    private var registry: VectorBroadcastRegistry? = null
-    private var watcher: PackageUpdateWatcher? = null
+    private var processName: String? = null
+    private var systemServerProcess: Boolean? = null
+    private val pendingOldHooks = PendingOldHooks(::logCleanupFailure)
+
+    @Volatile
+    private var generation: HotReloadController? = null
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        processName = param.processName
+        systemServerProcess = param.isSystemServer
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (param.packageName == "android" && Process.myUid() == Process.SYSTEM_UID && loader == null) {
+        if (ProcessGuards.isIsolatedProcess()) return
+        val isSystem = systemServerProcess == true ||
+            ProcessGuards.isEligibleSystemProcess(processName, param.isFirstPackage) ||
+            (systemServerProcess == null && param.isFirstPackage)
+        if (isSystem && param.packageName == "android" &&
+            Process.myUid() == Process.SYSTEM_UID && generation?.loader == null
+        ) {
             install(param.classLoader)
         }
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean {
-        val classLoader = loader ?: return false
-        // Android がまだ当モジュールの受信プロキシを保持している間は、引退するまで元のフックを維持する。
-        if (watcher != null || registry?.hasReceivers() == true) return false
-        // ホットリロード前に旧健全化タイマーを解除し、意図的な再読込をクラッシュ誤カウントしない。
-        SystemServerCrashGuard.cancelScheduledHealthy()
-        SystemServerCrashGuard.default.clearPendingForHotReload()
-        param.setSavedInstanceState(classLoader)
-        return true
-    }
+    override fun onHotReloading(param: HotReloadingParam): Boolean =
+        generation?.retire(param::setSavedInstanceState) ?: false
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        if (!param.isSystemServer) return
-        val classLoader = param.savedInstanceState as? ClassLoader ?: return
-        if (install(classLoader)) {
-            param.oldHookHandles.forEach { it.unhook() }
+        if (pendingOldHooks.reinstall(param, ::install)) {
             Log.i(
                 TAG,
                 "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}",
@@ -52,7 +60,9 @@ class HookEntry : XposedModule() {
     }
 
     @SuppressLint("BlockedPrivateApi")
+    @Synchronized
     private fun install(classLoader: ClassLoader): Boolean {
+        if (generation != null) return false
         Log.i(TAG, "System-server entry sdk=${Build.VERSION.SDK_INT} build=${Build.DISPLAY}")
         // 機種名・単一SDK縛りは廃止し、Android 16+ で DexKit／ランタイム契約検証により安全に適用する。
         if (Build.VERSION.SDK_INT < 36) return false
@@ -76,22 +86,33 @@ class HookEntry : XposedModule() {
                 return@runCatching false
             }
 
-            val packageWatcher = PackageUpdateWatcher(systemContext, worker).apply { register() }
-            val hooks = VectorBroadcastRegistry(this, classLoader)
-            try {
-                hooks.install()
-            } catch (error: Throwable) {
-                packageWatcher.run()
-                throw error
+            val gate = HotReloadGate(::logCleanupFailure)
+            gate.track()
+            val transaction = HookTransaction(::logCleanupFailure)
+            val packageWatcher = PackageUpdateWatcher(systemContext, worker)
+            val next = transaction.commitOrRollback {
+                transaction.addCleanup { packageWatcher.run() }
+                packageWatcher.register()
+                val hooks = VectorBroadcastRegistry(this, classLoader, gate)
+                hooks.install(transaction)
+                HotReloadController(
+                    loader = classLoader,
+                    hotReloadGate = gate,
+                    hasReceivers = hooks::hasReceivers,
+                    packageWatcher = packageWatcher,
+                    clearPending = { SystemServerCrashGuard.default.clearPendingForHotReload() },
+                    cancelHealthy = { SystemServerCrashGuard.cancelScheduledHealthy() },
+                )
             }
-            registry = hooks
-            watcher = packageWatcher
-            loader = classLoader
 
-            // 起動 50 秒後にバックグラウンドスレッドで健全化を記録する。
-            SystemServerCrashGuard.scheduleHealthy(worker) {
-                SystemServerCrashGuard.default.markHealthy()
+            // 予約中の退避を避け、予約に失敗しても確定済みのフックを管理できるようにする。
+            val scheduled = runCatching {
+                SystemServerCrashGuard.scheduleHealthy(worker) {
+                    SystemServerCrashGuard.default.markHealthy()
+                }
             }
+            generation = next
+            scheduled.onFailure { Log.w(TAG, "Could not schedule CrashGuard health check", it) }
             Log.i(TAG, "Vector receiver lifecycle hook ready build=${BuildConfig.VERSION_CODE}")
             true
         }.getOrElse { error ->
@@ -102,5 +123,9 @@ class HookEntry : XposedModule() {
 
     private companion object {
         const val TAG = "VectorBroadcastGuard"
+
+        fun logCleanupFailure(error: Throwable) {
+            runCatching { Log.w(TAG, "Could not release a hook or watcher", error) }
+        }
     }
 }

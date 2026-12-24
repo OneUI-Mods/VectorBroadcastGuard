@@ -316,7 +316,7 @@ class DexFeatureCacheAndProviderTest {
     }
 
     /** ユニットテスト用のインメモリ SharedPreferences（commit / apply 呼び出し回数も追跡）。 */
-    private class InMemorySharedPreferences : SharedPreferences {
+    internal class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
         var commitCount: Int = 0
             private set
