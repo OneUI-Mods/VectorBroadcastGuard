@@ -27,7 +27,8 @@ aligned="$(mktemp)"
 trap 'rm -f "$aligned"' EXIT
 "$android_tools/zipalign" -P 16 -f 4 "$release_dir/app-release-unsigned.apk" "$aligned"
 "$android_tools/apksigner" sign --ks .signing/release.keystore --ks-key-alias vector-broadcast-guard \
-    --ks-pass file:.signing/password --debuggable-apk-permitted false --out "$apk" "$aligned"
+    --ks-pass file:.signing/password --v1-signing-enabled false \
+    --debuggable-apk-permitted false --out "$apk" "$aligned"
 "$android_tools/zipalign" -c -P 16 4 "$apk"
-"$android_tools/apksigner" verify --print-certs "$apk"
+"$android_tools/apksigner" verify --verbose --print-certs "$apk"
 printf '%s\n' "$apk"

@@ -5,75 +5,107 @@ import android.content.SharedPreferences
 import android.util.Log
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * アプリプロセス側で libxposed API 102 サービスへ接続し、
- * RemotePreferences の同期および services.jar の事前ウォームアップを行うヘルパー。
- */
+/** 通知時に世代を進め、両方の設定の公開と破棄は同じ直列ワーカーだけで行う。 */
+internal class ServiceConnections<S : Any>(
+    private val worker: Executor,
+    private val preferences: (S, String) -> SharedPreferences?,
+    private val connected: (S) -> Unit,
+) {
+    data class Connection<S>(
+        val generation: Long,
+        val service: S,
+        val dex: SharedPreferences?,
+        val guard: SharedPreferences?,
+    )
+
+    private var generation = 0L
+    private var expected: S? = null
+    private var active: Connection<S>? = null
+
+    val current: Connection<S>?
+        @Synchronized get() = active?.takeIf { it.generation == generation && it.service === expected }
+
+    @Synchronized
+    fun bind(service: S) {
+        expected = service
+        val ticket = ++generation
+        worker.execute {
+            if (!isExpected(ticket, service)) return@execute
+            val dex = preferences(service, DexFeatureCache.REMOTE_GROUP)
+            if (!isExpected(ticket, service)) return@execute
+            val guard = preferences(service, SystemServerCrashGuard.REMOTE_GROUP)
+            synchronized(this) {
+                if (!isExpected(ticket, service)) return@execute
+                active = Connection(ticket, service, dex, guard)
+            }
+            if (isExpected(ticket, service)) connected(service)
+        }
+    }
+
+    @Synchronized
+    fun died(service: S) {
+        if (service !== expected) return
+        expected = null
+        val ticket = ++generation
+        worker.execute {
+            synchronized(this) {
+                if (ticket == generation && expected == null) active = null
+            }
+        }
+    }
+
+    @Synchronized
+    private fun isExpected(ticket: Long, service: S) = ticket == generation && expected === service
+}
+
+/** アプリ側で libxposed API 102 の接続を管理し、接続のたびに DE から再同期する。 */
 internal object FrameworkServiceConnection {
     private const val TAG = "VectorBroadcastGuard"
     private val registered = AtomicBoolean(false)
+    private val worker = ThreadPoolExecutor(
+        1, 1, 30L, TimeUnit.SECONDS, LinkedBlockingQueue(),
+        { task -> Thread(task, "VBG-ServiceSync").apply { isDaemon = true } },
+    ).apply { allowCoreThreadTimeOut(true) }
 
-    @Volatile internal var guardRemotePrefs: SharedPreferences? = null
+    @Volatile private var connections: ServiceConnections<XposedService>? = null
+    val current get() = connections?.current
 
-    private val worker: ThreadPoolExecutor by lazy {
-        ThreadPoolExecutor(
-            1,
-            1,
-            30L,
-            TimeUnit.SECONDS,
-            LinkedBlockingQueue(),
-            { task -> Thread(task, "VBG-ServiceSync").apply { isDaemon = true } },
-        ).apply { allowCoreThreadTimeOut(true) }
-    }
-
-    /** XposedService の接続リスナーを登録する（Direct Boot 中でも安全に呼び出し可能）。 */
     fun register(context: Context) {
         if (!registered.compareAndSet(false, true)) return
-        val appContext = context.applicationContext ?: context
-        val deContext = appContext.createDeviceProtectedStorageContext()
+        val deContext = (context.applicationContext ?: context).createDeviceProtectedStorageContext()
+        val listener = ServiceConnections<XposedService>(
+            worker,
+            preferences = { service, group ->
+                runCatching { service.getRemotePreferences(group) }
+                    .onFailure { Log.w(TAG, "SERVICE_PREFS_FAILED group=$group", it) }.getOrNull()
+            },
+            connected = { service ->
+                runCatching {
+                    SystemServerCrashGuard.syncResetEpochToRemote(deContext, current?.guard)
+                    if (current?.service === service) DexKitProvider.warmupAll(deContext)
+                }.onFailure { Log.w(TAG, "SERVICE_SYNC_FAILED", it) }
+            },
+        )
+        connections = listener
         runCatching {
             XposedServiceHelper.registerListener(
                 object : XposedServiceHelper.OnServiceListener {
-                    override fun onServiceBind(service: XposedService) {
-                        worker.execute {
-                            try {
-                                DexKitProvider.remoteCache = runCatching {
-                                    service.getRemotePreferences(DexFeatureCache.REMOTE_GROUP)
-                                }.getOrNull()
-                                val remoteGuard = runCatching {
-                                    service.getRemotePreferences(SystemServerCrashGuard.REMOTE_GROUP)
-                                }.getOrNull()
-                                guardRemotePrefs = remoteGuard
-                                SystemServerCrashGuard.syncResetEpochToRemote(deContext, remoteGuard)
-                                DexKitProvider.warmupAll(deContext)
-                                Log.i(
-                                    TAG,
-                                    "SERVICE_CONNECTED api=${service.apiVersion} framework=${service.frameworkName}",
-                                )
-                            } catch (error: Throwable) {
-                                Log.w(TAG, "SERVICE_SYNC_FAILED", error)
-                            }
-                        }
-                    }
-
-                    override fun onServiceDied(service: XposedService) {
-                        DexKitProvider.remoteCache = null
-                        guardRemotePrefs = null
-                        Log.w(TAG, "SERVICE_DISCONNECTED")
-                    }
+                    override fun onServiceBind(service: XposedService) = listener.bind(service)
+                    override fun onServiceDied(service: XposedService) = listener.died(service)
                 },
             )
         }.onFailure { error ->
+            registered.set(false)
             Log.w(TAG, "SERVICE_REGISTER_FAILED", error)
         }
     }
 
-    /** クラッシュ保護のリセット世代番号をインクリメントして DE ストレージと RemotePreferences へ commit() する。 */
-    fun resetCrashGuard(context: Context): Long =
-        SystemServerCrashGuard.incrementResetEpoch(context, guardRemotePrefs)
+    fun resetCrashGuard(context: Context): SystemServerCrashGuard.ResetResult? =
+        SystemServerCrashGuard.incrementResetEpoch(context, current?.guard)
 }

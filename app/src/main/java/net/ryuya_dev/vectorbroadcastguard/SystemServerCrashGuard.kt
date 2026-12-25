@@ -4,19 +4,14 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
-import android.util.Log
 import dev.ryuya.xposedkit.CrashGuardPolicy
 import dev.ryuya.xposedkit.CrashGuardState
-import dev.ryuya.xposedkit.CrashGuardStorage
 import java.io.File
+import java.util.Properties
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.ThreadLocalRandom
 
-/**
- * system_server 向けブートループ防止ガード。
- *
- * 起動 50 秒後の正常確認前に 3 回連続で終了し、各試行の間隔が 600 秒以内なら、
- * 次回以降のフック登録を自動抑止する。
- * モジュール版更新・Build.FINGERPRINT 更新・RemotePreferences の resetEpoch 更新で自動解除する。
- */
+/** 50 秒以内の未完了起動が 600 秒以内の間隔で 3 回続いたら、次の登録から抑止する。 */
 internal class SystemServerCrashGuard(
     private val stateFile: File = File(DEFAULT_STATE_FILE),
     private val moduleVersion: Int = BuildConfig.VERSION_CODE,
@@ -24,105 +19,188 @@ internal class SystemServerCrashGuard(
     private val windowMs: Long = WINDOW_MS,
     private val maxConsecutiveFailures: Int = MAX_CONSECUTIVE_FAILURES,
     private val clock: () -> Long = System::currentTimeMillis,
-    private val warnLogger: (String, Throwable?) -> Unit = ::defaultWarnLog,
+    private val warnLogger: (String, Throwable?) -> Unit = ::logWarning,
 ) {
-    /** 既存の呼び出し側に返すクラッシュ保護状態。 */
+    // 書き込み元は system_server のみ。更新前後の別のクラスローダーからも同じロックを取る。
+    private val fileLock = "VectorBroadcastGuard:${stateFile.absolutePath}".intern()
+
     internal data class GuardState(
         val moduleVersion: Int,
         val fingerprint: String,
         val resetEpoch: Long,
-        val pending: Boolean,
+        val attemptId: Long,
         val consecutiveFailures: Int,
         val lastAttemptMs: Long,
         val blocked: Boolean,
-        val lastHealthyMs: Long,
-    )
+    ) {
+        val pending: Boolean get() = attemptId != 0L && !blocked
+    }
 
-    /**
-     * フック登録の試行を開始する。
-     *
-     * @param remoteResetEpoch RemotePreferences から読み取った手動リセット世代番号。
-     * @return フック登録を許可する場合は true、保護発動中により抑止する場合は false。
-     */
-    @Synchronized
-    fun beginAttempt(remoteResetEpoch: Long = 0L): Boolean {
-        val previous = readKitState()
-        val effectiveEpoch = maxOf(remoteResetEpoch, previous?.resetEpoch ?: 0L)
-        // 連続失敗の判定期間は、従来どおり直前の試行から数える。
-        val current = previous?.copy(windowStartAtMs = previous.lastAttemptAtMs) ?: CrashGuardState()
+    private data class Record(val state: CrashGuardState, val attemptId: Long)
+
+    /** 抑止時は null を返す。保存できない場合も、従来どおり登録自体は許可する。 */
+    fun beginAttempt(remoteResetEpoch: Long = 0L): Attempt? = synchronized(fileLock) {
+        val previous = readRecord()
+        val current = previous?.state ?: CrashGuardState()
+        val epoch = maxOf(remoteResetEpoch, current.resetEpoch)
         val (allowed, next) = CrashGuardPolicy.evaluateBegin(
-            current = current,
+            current = current.copy(windowStartAtMs = current.lastAttemptAtMs),
             moduleVersion = moduleVersion,
             scopeSignature = fingerprint,
-            resetEpoch = effectiveEpoch,
+            resetEpoch = epoch,
             nowMs = clock(),
             maxStrikes = maxConsecutiveFailures + 1,
             strikeWindowMs = windowMs,
         )
-        if (!allowed) return false
-        if (!writeState(next)) return true
-
-        // ライブラリは上限に達した試行自体を許可するが、ここではその回から抑止する。
+        if (!allowed) return@synchronized null
         if (next.disabled) {
-            warnLogger(
-                "CRASH_GUARD_BLOCKED failures=$maxConsecutiveFailures windowMs=$windowMs version=$moduleVersion",
-                null,
-            )
+            writeRecord(next, 0L)
+            warnLogger("CRASH_GUARD_BLOCKED failures=$maxConsecutiveFailures windowMs=$windowMs version=$moduleVersion", null)
+            return@synchronized null
         }
-        return !next.disabled
+
+        val attemptId = sequence.updateAndGet { maxOf(1L, it + 1L, (previous?.attemptId ?: 0L) + 1L) }
+        // 実際の未完了回数と直前の起動時刻だけを戻す。旧タイマーの識別子は復活させない。
+        val rollback = if (next.strikes > 1) current else CrashGuardPolicy.evaluateHealthy(moduleVersion, fingerprint, epoch)
+        Attempt(attemptId, rollback, writeRecord(next, attemptId))
     }
 
-    /** 起動後 50 秒経過しシステムが安定稼働したことを記録する。 */
-    @Synchronized
-    fun markHealthy() {
-        val previous = readKitState()
-        writeState(CrashGuardPolicy.evaluateHealthy(moduleVersion, fingerprint, previous?.resetEpoch ?: 0L))
-    }
+    /** タイマーと取り消しは試行ごとに排他し、実行中の永続化が終わるまで退避を完了させない。 */
+    inner class Attempt internal constructor(
+        val attemptId: Long,
+        private val rollback: CrashGuardState,
+        private val recorded: Boolean,
+    ) {
+        private var timer: Runnable? = null
+        private var removeTimer: (() -> Unit)? = null
 
-    /** ホットリロード直後の再試行で失敗回数が増えないよう、進行中の試行を差し引く。 */
-    @Synchronized
-    fun clearPendingForHotReload() {
-        val kit = readKitState() ?: return
-        if (!kit.disabled && kit.strikes > 0) {
-            writeState(kit.copy(strikes = kit.strikes - 1))
+        fun scheduleHealthy(handler: Handler) = scheduleHealthyWith { task, delay ->
+            check(handler.postDelayed(task, delay)) { "健全化タイマーを予約できません" }
+            return@scheduleHealthyWith { handler.removeCallbacks(task) }
+        }
+
+        @Synchronized
+        internal fun scheduleHealthyWith(scheduler: (Runnable, Long) -> () -> Unit) {
+            cancelTimer()
+            lateinit var task: Runnable
+            task = Runnable {
+                synchronized(this) {
+                    if (timer !== task) return@Runnable
+                    timer = null
+                    removeTimer = null
+                    markHealthy()
+                }
+            }
+            timer = task
+            try {
+                removeTimer = scheduler(task, HEALTHY_DELAY_MS)
+            } catch (error: Throwable) {
+                timer = null
+                throw error
+            }
+        }
+
+        @Synchronized
+        fun cancelTimer() {
+            timer = null
+            removeTimer?.invoke()
+            removeTimer = null
+        }
+
+        @Synchronized
+        fun markHealthy(): Boolean =
+            finish(CrashGuardPolicy.evaluateHealthy(moduleVersion, fingerprint, rollback.resetEpoch))
+
+        @Synchronized
+        fun cancel(): Boolean {
+            cancelTimer()
+            return finish(rollback)
+        }
+
+        private fun finish(replacement: CrashGuardState): Boolean = synchronized(fileLock) {
+            if (!recorded) return@synchronized true
+            val current = readRecord() ?: return@synchronized false
+            if (current.attemptId != attemptId || current.state.moduleVersion != moduleVersion ||
+                current.state.scopeSignature != fingerprint || current.state.resetEpoch != rollback.resetEpoch
+            ) return@synchronized true
+            writeRecord(replacement, 0L)
         }
     }
 
-    /** 進行中の試行を失敗回数に含めず、従来の形式で状態を返す。 */
-    @Synchronized
-    fun readState(): GuardState? {
-        val kit = readKitState() ?: return null
-        return GuardState(
-            moduleVersion = kit.moduleVersion,
-            fingerprint = kit.scopeSignature,
-            resetEpoch = kit.resetEpoch,
-            pending = !kit.disabled && kit.strikes > 0,
-            consecutiveFailures = if (kit.disabled) maxConsecutiveFailures else (kit.strikes - 1).coerceAtLeast(0),
-            lastAttemptMs = kit.lastAttemptAtMs,
-            blocked = kit.disabled,
-            lastHealthyMs = 0L,
+    fun readState(): GuardState? = synchronized(fileLock) {
+        val record = readRecord() ?: return@synchronized null
+        val state = record.state
+        GuardState(
+            moduleVersion = state.moduleVersion,
+            fingerprint = state.scopeSignature,
+            resetEpoch = state.resetEpoch,
+            attemptId = record.attemptId,
+            consecutiveFailures = when {
+                state.disabled -> maxConsecutiveFailures
+                record.attemptId != 0L -> (state.strikes - 1).coerceAtLeast(0)
+                else -> state.strikes
+            },
+            lastAttemptMs = state.lastAttemptAtMs,
+            blocked = state.disabled,
         )
     }
 
-    private fun readKitState(): CrashGuardState? {
+    // キットの公開ストレージ API では試行 ID を指定できないため、同じ形式で一括保存する。
+    private fun readRecord(): Record? {
         if (!stateFile.isFile) return null
-        return CrashGuardStorage.read(
-            stateFile,
-            signatureKey = PROP_FINGERPRINT,
-            onWarn = { msg, err -> warnLogger("CRASH_GUARD_READ_FAILED path=${stateFile.path} $msg", err) },
-        )
+        return try {
+            val data = Properties()
+            stateFile.inputStream().use { data.load(it) }
+            val last = data.getProperty("lastAttemptAtMs")?.toLongOrNull() ?: 0L
+            val state = CrashGuardState(
+                moduleVersion = data.getProperty("moduleVersion")?.toIntOrNull() ?: 0,
+                scopeSignature = data.getProperty("fingerprint") ?: data.getProperty("scopeSignature")
+                    ?: data.getProperty("hostSignature").orEmpty(),
+                strikes = data.getProperty("strikes")?.toIntOrNull() ?: 0,
+                disabled = data.getProperty("disabled").toBoolean(),
+                resetEpoch = data.getProperty("resetEpoch")?.toLongOrNull() ?: 0L,
+                lastAttemptAtMs = last,
+                windowStartAtMs = data.getProperty("windowStartAtMs")?.toLongOrNull() ?: last,
+            )
+            // 旧形式で未完了だった試行は、新規に発行しない負の番号で区別する。
+            val legacyId = if (state.strikes > 0 && !state.disabled) -1L else 0L
+            Record(state, data.getProperty("attemptId")?.toLongOrNull() ?: legacyId)
+        } catch (error: Exception) {
+            warnLogger("CRASH_GUARD_READ_FAILED path=${stateFile.path}", error)
+            null
+        }
     }
 
-    private fun writeState(state: CrashGuardState): Boolean =
-        CrashGuardStorage.write(
-            stateFile,
-            state,
-            signatureKey = PROP_FINGERPRINT,
-            onWarn = { msg, err -> warnLogger("CRASH_GUARD_WRITE_FAILED path=${stateFile.path} $msg", err) },
-        )
+    private fun writeRecord(state: CrashGuardState, attemptId: Long): Boolean {
+        val temporary = File("${stateFile.path}.tmp")
+        return try {
+            val data = Properties().apply {
+                setProperty("moduleVersion", state.moduleVersion.toString())
+                setProperty("fingerprint", state.scopeSignature)
+                setProperty("strikes", state.strikes.toString())
+                setProperty("disabled", state.disabled.toString())
+                setProperty("resetEpoch", state.resetEpoch.toString())
+                setProperty("lastAttemptAtMs", state.lastAttemptAtMs.toString())
+                setProperty("windowStartAtMs", state.windowStartAtMs.toString())
+                setProperty("attemptId", attemptId.toString())
+            }
+            stateFile.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
+            temporary.outputStream().use { output ->
+                data.store(output, null)
+                output.fd.sync()
+            }
+            check(temporary.renameTo(stateFile))
+            true
+        } catch (error: Exception) {
+            temporary.delete()
+            warnLogger("CRASH_GUARD_WRITE_FAILED path=${stateFile.path}", error)
+            false
+        }
+    }
+
+    data class ResetResult(val epoch: Long, val synced: Boolean)
 
     companion object {
-        private const val TAG = "VectorBroadcastGuard"
         const val DEFAULT_STATE_FILE = "/data/system/vectorbroadcastguard_crash_guard.properties"
         const val REMOTE_GROUP = "crash_guard"
         const val LOCAL_PREFS_NAME = "crash_guard_control"
@@ -130,99 +208,62 @@ internal class SystemServerCrashGuard(
         const val WINDOW_MS = CrashGuardPolicy.DEFAULT_STRIKE_WINDOW_MS
         const val MAX_CONSECUTIVE_FAILURES = CrashGuardPolicy.DEFAULT_MAX_STRIKES
         const val HEALTHY_DELAY_MS = CrashGuardPolicy.DEFAULT_SYSTEM_HEALTHY_DELAY_MS
-
-        private const val PROP_FINGERPRINT = "fingerprint"
-
+        private val sequence = AtomicLong(ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE / 2))
         val default: SystemServerCrashGuard by lazy { SystemServerCrashGuard() }
 
-        private val timerLock = Any()
-        private var cancelPendingTimer: (() -> Unit)? = null
         private val resetLock = Any()
+        // commit が失敗してもメモリ上は更新される。未保存の値を次の同期に使わない。
+        private var failedLocal: Pair<SharedPreferences, Long>? = null
+        private var pendingRemoteEpoch: Long? = null
 
-        /** バックグラウンドハンドラ上で 50 秒後の健全化タスクを予約する。既存タイマーがあれば先に解除する。 */
-        fun scheduleHealthy(
-            handler: Handler,
-            delayMs: Long = HEALTHY_DELAY_MS,
-            action: () -> Unit,
-        ) {
-            scheduleHealthyWith(delayMs, action) { runnable, delay ->
-                handler.postDelayed(runnable, delay)
-                ; { handler.removeCallbacks(runnable) }
-            }
-        }
-
-        /** テスト差し替え可能なスケジューラ経由で遅延健全化タスクを予約する。 */
-        internal fun scheduleHealthyWith(
-            delayMs: Long = HEALTHY_DELAY_MS,
-            action: () -> Unit,
-            scheduler: (Runnable, Long) -> () -> Unit,
-        ) {
-            synchronized(timerLock) {
-                cancelPendingTimer?.invoke()
-                cancelPendingTimer = null
-                lateinit var task: Runnable
-                task = Runnable {
-                    synchronized(timerLock) {
-                        cancelPendingTimer = null
-                    }
-                    action()
-                }
-                cancelPendingTimer = scheduler(task, delayMs)
-            }
-        }
-
-        /** 予約済みの健全化タイマーを確実に解除する（ホットリロード時および再初期化時用）。 */
-        fun cancelScheduledHealthy() {
-            synchronized(timerLock) {
-                cancelPendingTimer?.invoke()
-                cancelPendingTimer = null
-            }
-        }
-
-        /** RemotePreferences からリセット世代番号を読み取る（未接続・失敗時は 0）。 */
         fun readRemoteResetEpoch(remotePrefs: SharedPreferences?): Long =
             runCatching { remotePrefs?.getLong(KEY_RESET_EPOCH, 0L) ?: 0L }.getOrDefault(0L)
 
-        /** アプリ側 DE ストレージからローカルのリセット世代番号を読み取る。 */
-        fun readLocalResetEpoch(context: Context): Long = runCatching {
-            deControlPrefs(context).getLong(KEY_RESET_EPOCH, 0L)
-        }.getOrDefault(0L)
+        private fun localEpoch(prefs: SharedPreferences): Long =
+            failedLocal?.takeIf { it.first === prefs }?.second ?: prefs.getLong(KEY_RESET_EPOCH, 0L)
 
-        /**
-         * 手動リセットを実行し、resetEpoch をインクリメントして DE ストレージと RemotePreferences へ
-         * 同期 commit() で永続化する。
-         */
-        fun incrementResetEpoch(context: Context, remotePrefs: SharedPreferences?): Long =
+        fun readLocalResetEpoch(context: Context): Long = synchronized(resetLock) {
+            runCatching { localEpoch(deControlPrefs(context)) }.getOrDefault(0L)
+        }
+
+        fun incrementResetEpoch(context: Context, remote: SharedPreferences?): ResetResult? =
+            runCatching { incrementResetEpoch(deControlPrefs(context), remote) }
+                .onFailure { logWarning("CRASH_GUARD_LOCAL_RESET_FAILED", it) }.getOrNull()
+
+        internal fun incrementResetEpoch(local: SharedPreferences, remote: SharedPreferences?): ResetResult? =
             synchronized(resetLock) {
-                val localPrefs = deControlPrefs(context)
-                val currentLocal = localPrefs.getLong(KEY_RESET_EPOCH, 0L)
-                val currentRemote = readRemoteResetEpoch(remotePrefs)
-                val nextEpoch = maxOf(currentLocal, currentRemote) + 1L
-                localPrefs.edit().putLong(KEY_RESET_EPOCH, nextEpoch).commit()
-                if (remotePrefs != null) {
-                    runCatching {
-                        remotePrefs.edit().putLong(KEY_RESET_EPOCH, nextEpoch).commit()
-                    }.onFailure { error ->
-                        defaultWarnLog("CRASH_GUARD_REMOTE_RESET_FAILED epoch=$nextEpoch", error)
-                    }
+                val previous = localEpoch(local)
+                val next = maxOf(previous, readRemoteResetEpoch(remote)) + 1L
+                if (!commitEpoch(local, next, "LOCAL_RESET")) {
+                    failedLocal = local to previous
+                    return@synchronized null
                 }
-                nextEpoch
+                failedLocal = null
+                pendingRemoteEpoch = next
+                ResetResult(next, syncResetEpochToRemote(local, remote))
             }
 
-        /** ローカル DE ストレージに保持された resetEpoch を XposedService 接続後の RemotePreferences へ同期する。 */
-        fun syncResetEpochToRemote(context: Context, remotePrefs: SharedPreferences?) {
-            if (remotePrefs == null) return
+        fun syncResetEpochToRemote(context: Context, remote: SharedPreferences?): Boolean =
+            syncResetEpochToRemote(deControlPrefs(context), remote)
+
+        internal fun syncResetEpochToRemote(local: SharedPreferences, remote: SharedPreferences?): Boolean =
             synchronized(resetLock) {
-                val localEpoch = readLocalResetEpoch(context)
-                val remoteEpoch = readRemoteResetEpoch(remotePrefs)
-                if (localEpoch > remoteEpoch) {
-                    runCatching {
-                        remotePrefs.edit().putLong(KEY_RESET_EPOCH, localEpoch).commit()
-                    }.onFailure { error ->
-                        defaultWarnLog("CRASH_GUARD_REMOTE_SYNC_FAILED epoch=$localEpoch", error)
-                    }
+                if (remote == null) return@synchronized false
+                val epoch = localEpoch(local)
+                val current = readRemoteResetEpoch(remote)
+                if (epoch > current || (epoch == current && pendingRemoteEpoch == epoch)) {
+                    pendingRemoteEpoch = epoch
+                    if (!commitEpoch(remote, epoch, "REMOTE_SYNC")) return@synchronized false
                 }
+                pendingRemoteEpoch = null
+                true
             }
+
+        private fun commitEpoch(prefs: SharedPreferences, epoch: Long, operation: String): Boolean {
+            val result = runCatching { prefs.edit().putLong(KEY_RESET_EPOCH, epoch).commit() }
+            if (result.getOrNull() == true) return true
+            logWarning("CRASH_GUARD_${operation}_FAILED epoch=$epoch", result.exceptionOrNull())
+            return false
         }
 
         private fun deControlPrefs(context: Context): SharedPreferences =
@@ -231,11 +272,5 @@ internal class SystemServerCrashGuard(
 
         internal fun safeFingerprint(): String =
             runCatching { Build.FINGERPRINT }.getOrNull().orEmpty().ifBlank { "unknown" }
-
-        private fun defaultWarnLog(message: String, error: Throwable?) {
-            runCatching {
-                if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
-            }
-        }
     }
 }

@@ -23,14 +23,14 @@ internal object BroadcastDexResolvers {
     )
 
     /** 機能: broadcast_controller */
-    fun resolveController(): ControllerBindings? {
-        val raw = DexFeatureCache.resolve(FEATURE_CONTROLLER) ?: return null
+    fun resolveController(cache: DexFeatureCache.Session): ControllerBindings? {
+        val raw = cache.resolve(FEATURE_CONTROLLER) ?: return null
         return ControllerBindings(raw["controller"] ?: return null)
     }
 
     /** 機能: broadcast_retirement */
-    fun resolveRetirement(): RetirementBindings? {
-        val raw = DexFeatureCache.resolve(FEATURE_RETIREMENT) ?: return null
+    fun resolveRetirement(cache: DexFeatureCache.Session): RetirementBindings? {
+        val raw = cache.resolve(FEATURE_RETIREMENT) ?: return null
         return RetirementBindings(
             queueClass = raw["queue"] ?: return null,
             processQueueClass = raw["processQueue"] ?: return null,

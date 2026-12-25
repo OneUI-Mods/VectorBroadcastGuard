@@ -1,10 +1,18 @@
 package net.ryuya_dev.vectorbroadcastguard
 
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
+import net.ryuya_dev.vectorbroadcastguard.DexFeatureCacheAndProviderTest.InMemorySharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -28,15 +36,15 @@ class SystemServerCrashGuardTest {
         )
 
         // 1〜3 回目の起動が markHealthy() 前に連続クラッシュした状態を再現する。
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         now += 30_000L
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         now += 30_000L
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         now += 30_000L
 
         // 3 回連続未完了の次の起動でフック登録が自動抑止される。
-        assertFalse(guard.beginAttempt())
+        assertNull(guard.beginAttempt())
         assertTrue(guard.readState()?.blocked == true)
         assertTrue(warnings.any { it.contains("CRASH_GUARD_BLOCKED") })
         // 一時ファイルが残っていないことも確認する。
@@ -55,15 +63,15 @@ class SystemServerCrashGuardTest {
             warnLogger = { _, _ -> },
         )
 
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         now += 30_000L
-        assertTrue(guard.beginAttempt()) // failures = 1
+        assertNotNull(guard.beginAttempt()) // 未完了の起動が 1 回
         now += 30_000L
-        assertTrue(guard.beginAttempt()) // failures = 2
+        assertNotNull(guard.beginAttempt()) // 未完了の起動が 2 回
 
         // 600 秒窓を超過すると未完了カウントがリセットされる。
         now += SystemServerCrashGuard.WINDOW_MS + 1L
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         val state = guard.readState()
         assertNotNull(state)
         assertFalse(state!!.blocked)
@@ -82,11 +90,11 @@ class SystemServerCrashGuardTest {
             warnLogger = { _, _ -> },
         )
 
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         now += 10_000L
-        assertTrue(guard.beginAttempt()) // failures = 1
+        val attempt = checkNotNull(guard.beginAttempt())
         now += SystemServerCrashGuard.HEALTHY_DELAY_MS
-        guard.markHealthy()
+        assertTrue(attempt.markHealthy())
 
         val healthy = guard.readState()
         assertNotNull(healthy)
@@ -95,7 +103,7 @@ class SystemServerCrashGuardTest {
         assertFalse(healthy.blocked)
 
         now += 10_000L
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         assertEquals(0, guard.readState()?.consecutiveFailures)
     }
 
@@ -105,13 +113,13 @@ class SystemServerCrashGuardTest {
         var now = 1_000L
 
         fun triggerBlock(guard: SystemServerCrashGuard, epoch: Long = 0L) {
-            assertTrue(guard.beginAttempt(epoch))
+            assertNotNull(guard.beginAttempt(epoch))
             now += 10_000L
-            assertTrue(guard.beginAttempt(epoch))
+            assertNotNull(guard.beginAttempt(epoch))
             now += 10_000L
-            assertTrue(guard.beginAttempt(epoch))
+            assertNotNull(guard.beginAttempt(epoch))
             now += 10_000L
-            assertFalse(guard.beginAttempt(epoch))
+            assertNull(guard.beginAttempt(epoch))
         }
 
         val initialGuard = SystemServerCrashGuard(
@@ -132,17 +140,17 @@ class SystemServerCrashGuardTest {
             warnLogger = { _, _ -> },
         )
         now += 10_000L
-        assertTrue(updatedModuleGuard.beginAttempt())
+        assertNotNull(updatedModuleGuard.beginAttempt())
         assertTrue(updatedModuleGuard.readState()?.pending == true)
         assertEquals(18, updatedModuleGuard.readState()?.moduleVersion)
 
         // 新バージョンで再度ブロックさせた後、Build.FINGERPRINT 更新で解除される。
         now += 10_000L
-        assertTrue(updatedModuleGuard.beginAttempt())
+        assertNotNull(updatedModuleGuard.beginAttempt())
         now += 10_000L
-        assertTrue(updatedModuleGuard.beginAttempt())
+        assertNotNull(updatedModuleGuard.beginAttempt())
         now += 10_000L
-        assertFalse(updatedModuleGuard.beginAttempt())
+        assertNull(updatedModuleGuard.beginAttempt())
 
         val otaGuard = SystemServerCrashGuard(
             stateFile = stateFile,
@@ -152,19 +160,19 @@ class SystemServerCrashGuardTest {
             warnLogger = { _, _ -> },
         )
         now += 10_000L
-        assertTrue(otaGuard.beginAttempt())
+        assertNotNull(otaGuard.beginAttempt())
         assertEquals("fp-2-ota", otaGuard.readState()?.fingerprint)
 
         // さらにブロックさせた後、RemotePreferences の resetEpoch 更新で解除される。
         now += 10_000L
-        assertTrue(otaGuard.beginAttempt())
+        assertNotNull(otaGuard.beginAttempt())
         now += 10_000L
-        assertTrue(otaGuard.beginAttempt())
+        assertNotNull(otaGuard.beginAttempt())
         now += 10_000L
-        assertFalse(otaGuard.beginAttempt())
+        assertNull(otaGuard.beginAttempt())
 
         now += 10_000L
-        assertTrue(otaGuard.beginAttempt(remoteResetEpoch = 1L))
+        assertNotNull(otaGuard.beginAttempt(remoteResetEpoch = 1L))
         val afterReset = otaGuard.readState()
         assertNotNull(afterReset)
         assertFalse(afterReset!!.blocked)
@@ -173,59 +181,141 @@ class SystemServerCrashGuardTest {
     }
 
     @Test
-    fun hotReloadCancelsOldTimerAndAvoidsFalseCrashCount() {
-        val stateFile = File(tempFolder.root, "crash_guard.properties")
+    fun staleTimerAndStaleCancellationCannotWriteAcrossAttemptsOrVersions() {
+        val file = tempFolder.newFile("guard.properties")
+        val old = SystemServerCrashGuard(file, 17, "fp", clock = { 1_000L })
+        val first = checkNotNull(old.beginAttempt())
+        val scheduled = mutableListOf<Runnable>()
+        var cancelled = 0
+        repeat(2) {
+            first.scheduleHealthyWith { task, delay ->
+                assertEquals(SystemServerCrashGuard.HEALTHY_DELAY_MS, delay)
+                scheduled.add(task)
+                return@scheduleHealthyWith { cancelled++ }
+            }
+        }
+        scheduled.first().run()
+        assertTrue(old.readState()!!.pending)
+        assertTrue(first.cancel())
+        assertEquals(2, cancelled)
+
+        val second = checkNotNull(old.beginAttempt())
+        assertNotEquals(first.attemptId, second.attemptId)
+        scheduled.last().run()
+        first.markHealthy()
+        first.cancel()
+        assertEquals(second.attemptId, old.readState()!!.attemptId)
+        assertEquals(0, old.readState()!!.consecutiveFailures)
+
+        val updated = SystemServerCrashGuard(file, 18, "fp", clock = { 1_000L })
+        checkNotNull(updated.beginAttempt(4L))
+        val expected = updated.readState()
+        second.markHealthy()
+        second.cancel()
+        assertEquals(expected, updated.readState())
+        assertEquals(18, expected!!.moduleVersion)
+        assertTrue(expected.pending)
+    }
+
+    @Test
+    fun matchingIdWithWrongModuleVersionCannotBeCompleted() {
+        val file = tempFolder.newFile("guard.properties")
+        val guard = SystemServerCrashGuard(file, 17, "fp")
+        val attempt = checkNotNull(guard.beginAttempt())
+        file.writeText(file.readText().replace("moduleVersion=17", "moduleVersion=18"))
+        attempt.markHealthy()
+        attempt.cancel()
+        assertEquals(18, guard.readState()!!.moduleVersion)
+        assertEquals(attempt.attemptId, guard.readState()!!.attemptId)
+    }
+
+    @Test
+    fun cancellationWaitsForRunningTimerBeforeReturning() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val file = object : File(tempFolder.root, "guard.properties") {
+            @Volatile var pauseRead = false
+
+            override fun isFile(): Boolean {
+                if (pauseRead) {
+                    pauseRead = false
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                return super.isFile()
+            }
+        }
+        val guard = SystemServerCrashGuard(file, 17, "fp")
+        val attempt = checkNotNull(guard.beginAttempt())
+        lateinit var timer: Runnable
+        attempt.scheduleHealthyWith { task, _ ->
+            timer = task
+            return@scheduleHealthyWith {}
+        }
+        val started = CountDownLatch(1)
+        val cancelled = FutureTask {
+            started.countDown()
+            attempt.cancel()
+        }
+        // 永続化直前でタイマーを止め、取り消し側が先に完了できないことを確認する。
+        file.pauseRead = true
+        val running = FutureTask(timer, Unit)
+        thread(isDaemon = true) { running.run() }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            thread(isDaemon = true) { cancelled.run() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertThrows(TimeoutException::class.java) { cancelled.get(50, TimeUnit.MILLISECONDS) }
+        } finally {
+            release.countDown()
+        }
+        running.get(5, TimeUnit.SECONDS)
+        assertTrue(cancelled.get(5, TimeUnit.SECONDS))
+        assertFalse(guard.readState()!!.pending)
+    }
+
+    @Test
+    fun rolledBackAttemptsPreserveRealFailuresAndDoNotExtendTheWindow() {
+        val file = tempFolder.newFile("guard.properties")
         var now = 1_000L
-        val guard = SystemServerCrashGuard(
-            stateFile = stateFile,
-            moduleVersion = 17,
-            fingerprint = "fp-1",
-            clock = { now },
-            warnLogger = { _, _ -> },
-        )
+        val guard = SystemServerCrashGuard(file, 17, "fp", clock = { now })
+        checkNotNull(guard.beginAttempt())
+        repeat(6) {
+            now += 10_000
+            val attempt = checkNotNull(guard.beginAttempt())
+            assertThrows(IllegalStateException::class.java) {
+                attempt.registerHooks<Unit> { error("登録失敗") }
+            }
+            val state = checkNotNull(guard.readState())
+            assertFalse(state.pending)
+            assertEquals(1, state.consecutiveFailures)
+            assertEquals(1_000L, state.lastAttemptMs)
+        }
+        now = 1_001L + SystemServerCrashGuard.WINDOW_MS
+        checkNotNull(guard.beginAttempt())
+        assertEquals(0, guard.readState()!!.consecutiveFailures)
+    }
 
-        val cancelledCount = AtomicInteger(0)
-        val scheduledTasks = mutableListOf<Runnable>()
+    @Test
+    fun failedLocalResetIsNotPublishedAndFailedRemoteResetIsRetried() {
+        val local = InMemorySharedPreferences()
+        val remote = InMemorySharedPreferences()
+        local.commitSucceeds = false
+        assertNull(SystemServerCrashGuard.incrementResetEpoch(local, remote))
+        SystemServerCrashGuard.syncResetEpochToRemote(local, remote)
+        assertEquals(0, remote.commitCount)
 
-        assertTrue(guard.beginAttempt())
-        SystemServerCrashGuard.scheduleHealthyWith(
-            delayMs = SystemServerCrashGuard.HEALTHY_DELAY_MS,
-            action = { guard.markHealthy() },
-            scheduler = { runnable, _ ->
-                scheduledTasks.add(runnable)
-                ; { cancelledCount.incrementAndGet() }
-            },
-        )
-
-        // ホットリロード移行時に旧タイマーを解除し pending を安全にクリアする。
-        SystemServerCrashGuard.cancelScheduledHealthy()
-        guard.clearPendingForHotReload()
-        assertEquals(1, cancelledCount.get())
-
-        now += 5_000L
-        assertTrue(guard.beginAttempt())
-        assertEquals(0, guard.readState()?.consecutiveFailures)
-
-        // 再予約後にさらに予約しても旧タイマーが解除される。
-        SystemServerCrashGuard.scheduleHealthyWith(
-            delayMs = SystemServerCrashGuard.HEALTHY_DELAY_MS,
-            action = { guard.markHealthy() },
-            scheduler = { runnable, _ ->
-                scheduledTasks.add(runnable)
-                ; { cancelledCount.incrementAndGet() }
-            },
-        )
-        SystemServerCrashGuard.scheduleHealthyWith(
-            delayMs = SystemServerCrashGuard.HEALTHY_DELAY_MS,
-            action = { guard.markHealthy() },
-            scheduler = { runnable, _ ->
-                scheduledTasks.add(runnable)
-                ; { cancelledCount.incrementAndGet() }
-            },
-        )
-        assertEquals(2, cancelledCount.get())
-        SystemServerCrashGuard.cancelScheduledHealthy()
-        assertEquals(3, cancelledCount.get())
+        local.commitSucceeds = true
+        remote.commitSucceeds = false
+        val reset = checkNotNull(SystemServerCrashGuard.incrementResetEpoch(local, remote))
+        assertEquals(1L, reset.epoch)
+        assertFalse(reset.synced)
+        assertEquals(1, remote.commitCount)
+        remote.commitSucceeds = true
+        assertTrue(SystemServerCrashGuard.syncResetEpochToRemote(local, remote))
+        assertEquals(2, remote.commitCount)
+        assertTrue(SystemServerCrashGuard.syncResetEpochToRemote(local, remote))
+        assertEquals(2, remote.commitCount)
     }
 
     @Test
@@ -240,7 +330,7 @@ class SystemServerCrashGuardTest {
             warnLogger = { msg, err -> logged.add(msg to err) },
         )
 
-        assertTrue(guard.beginAttempt())
+        assertNotNull(guard.beginAttempt())
         assertTrue(logged.any { it.first.contains("CRASH_GUARD_WRITE_FAILED") || it.first.contains("CRASH_GUARD_RENAME_FAILED") })
     }
 }

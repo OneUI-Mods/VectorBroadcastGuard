@@ -2,6 +2,7 @@ package net.ryuya_dev.vectorbroadcastguard
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import net.ryuya_dev.vectorbroadcastguard.DexFeatureCacheAndProviderTest.InMemorySharedPreferences
+import net.ryuya_dev.vectorbroadcastguard.InstallRepairReceiver.Companion.recordCompletedPackages
 import net.ryuya_dev.vectorbroadcastguard.InstallRepairReceiver.Companion.recordMirrors
 import net.ryuya_dev.vectorbroadcastguard.InstallRepairReceiver.Companion.submitRepair
 import net.ryuya_dev.vectorbroadcastguard.InstallRepairReceiver.Companion.trackedModules
@@ -27,14 +29,19 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class InstallRepairReceiverTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     @Test
     fun concurrentSubmissionsRunSeriallyAndCommitEveryMirrorUpdate() {
         val prefs = InMemorySharedPreferences()
         val packages = (1..32).map { "example.module$it" }
-        recordMirrors(prefs, packages.joinToString("\n") { "Mirrored $it.old base.apk\nMirrored $it.gone base.apk" })
+        recordMirrors(prefs, packages.joinToString("\n") { "Mirrored $it.old\nMirrored $it.gone" })
 
         val submitters = Executors.newFixedThreadPool(4)
         val start = CountDownLatch(1)
@@ -50,7 +57,7 @@ class InstallRepairReceiverTest {
                         workers.add(Thread.currentThread())
                         peak.accumulateAndGet(running.incrementAndGet(), ::maxOf)
                         try {
-                            recordMirrors(prefs, "Cleaned $name.old\nMirrored $name base.apk\nRemoved $name.gone")
+                            recordMirrors(prefs, "Cleaned $name.old\nMirrored $name\nRemoved $name.gone")
                         } finally {
                             running.decrementAndGet()
                         }
@@ -69,6 +76,89 @@ class InstallRepairReceiverTest {
         assertEquals(packages.toSet(), prefs.getStringSet("packages", null))
         assertEquals(packages.size + 1, prefs.commitCount)
         assertEquals(0, prefs.applyCount)
+    }
+
+    @Test
+    fun partialOutputCommitsOnlyRequestedCompletePackageRecords() {
+        val packages = listOf("example.complete", "example.old", "example.failed", "example.cut")
+        val output = "Mirrored example.complete\nCleaned example.old\nMirrored unrelated.name\n" +
+            "Removed example.failed extra\nRemoved example.cut"
+        for (result in listOf(
+            ProcessRunResult(3, output),
+            ProcessRunResult(null, output, truncated = true),
+            ProcessRunResult(0, output, IOException("読み取り失敗")),
+            ProcessRunResult(0, output, truncated = true),
+        )) {
+            val prefs = InMemorySharedPreferences()
+            recordMirrors(prefs, "Mirrored example.old\nMirrored example.failed\nMirrored example.cut")
+            recordCompletedPackages(prefs, packages, result)
+            assertEquals(setOf("example.complete", "example.failed", "example.cut"), trackedModules(prefs).toSet())
+            assertEquals(2, prefs.commitCount)
+        }
+    }
+
+    @Test
+    fun failedMirrorCommitIsRetriedEvenWhenMemoryAlreadyMatches() {
+        val prefs = InMemorySharedPreferences()
+        val packages = listOf("example.complete")
+        val output = ProcessRunResult(0, "Mirrored example.complete\n")
+        prefs.commitSucceeds = false
+        assertThrows(IllegalStateException::class.java) { recordCompletedPackages(prefs, packages, output) }
+        prefs.commitSucceeds = true
+        recordCompletedPackages(prefs, packages, output)
+        assertEquals(2, prefs.commitCount)
+        assertEquals(packages, trackedModules(prefs))
+    }
+
+    @Test
+    fun failedUnlinkOrDirectoryRemovalPreservesMarkerAndTrackingUntilRetry() {
+        // 実機用の前処理を除き、削除処理の対象をテスト用の一時ディレクトリに限定する。
+        val asset = listOf("src/main/assets/repair-incfs.sh", "app/src/main/assets/repair-incfs.sh")
+            .map(::File).first { it.isFile }.readText()
+        val cleanup = asset.substring(asset.indexOf("cleanup_mirrors()"), asset.indexOf("copied=0"))
+            .replace("/data/app/", "./data/app/")
+        val script = """
+            set -u
+            vector_pid=1
+            nsenter() { shift 4; "$@"; }
+            pm() { return 0; }
+            $cleanup
+        """.trimIndent()
+        val packages = listOf("example.done", "example.failed")
+        for (failure in listOf("unlink", "rmdir")) {
+            val root = tempFolder.newFolder(failure)
+            fun mirror(name: String) = File(root, "data/app/~~base/$name-test").apply {
+                check(mkdirs())
+                resolve(".vector-incfs-guard").writeText("")
+                resolve("base.apk").writeText("apk")
+            }
+            val completed = mirror(packages.first())
+            val failed = mirror(packages.last())
+            val blocker = if (failure == "unlink") {
+                failed.resolve("split.apk").apply { check(mkdir()) }
+            } else {
+                failed.resolve("other").apply { writeText("保持") }
+            }
+            val prefs = InMemorySharedPreferences()
+            recordMirrors(prefs, packages.joinToString("\n") { "Mirrored $it" })
+            fun cleanupPackages(): ProcessRunResult {
+                val process = ProcessBuilder(listOf("sh", "-s", "--", "--cleanup") + packages)
+                    .directory(root).redirectErrorStream(true).start()
+                return runProcessWithInput(process, script.toByteArray()).also {
+                    recordCompletedPackages(prefs, packages, it)
+                }
+            }
+            val partial = cleanupPackages()
+            assertEquals(partial.output, 3, partial.exitCode)
+            assertFalse(completed.exists())
+            assertTrue(failed.resolve(".vector-incfs-guard").isFile)
+            assertEquals(listOf("example.failed"), trackedModules(prefs))
+            check(blocker.delete())
+            val retried = cleanupPackages()
+            assertEquals(retried.output, 0, retried.exitCode)
+            assertFalse(failed.exists())
+            assertTrue(trackedModules(prefs).isEmpty())
+        }
     }
 
     @Test

@@ -10,17 +10,30 @@ fi
 
 cleanup_mirrors() {
     nsenter -t "$vector_pid" -m -- sh -c '
+            cleaned=0
             for marker in /data/app/~~*/"$1"-*/.vector-incfs-guard; do
                 [ -f "$marker" ] || continue
                 directory="${marker%/*}"
                 [ "$directory" = "$2" ] && continue
                 for file in "$directory"/*.apk "$directory"/.*.vector-guard-*; do
-                    [ -f "$file" ] && unlink "$file"
+                    [ -e "$file" ] || [ -L "$file" ] || continue
+                    unlink "$file" || exit 3
+                    [ ! -e "$file" ] && [ ! -L "$file" ] || exit 3
                 done
-                unlink "$marker"
-                rmdir "$directory"
-                echo "Cleaned $1"
+                unlink "$marker" || exit 3
+                if ! rmdir "$directory"; then
+                    # 次回も管理対象として検出できるようにする。
+                    touch "$marker" || exit 3
+                    exit 3
+                fi
+                cleaned=1
             done
+            # 既存の複製が一致する場合も、前回記録できなかった追跡情報を復元する。
+            if [ -n "$2" ] && [ -f "$2/.vector-incfs-guard" ]; then
+                echo Mirrored
+            elif [ "$cleaned" -eq 1 ]; then
+                echo Cleaned
+            fi
         ' sh "$1" "$2"
 }
 
@@ -30,9 +43,9 @@ if [ "${1:-}" = '--cleanup' ]; then
         case "$package" in
             *[!a-zA-Z0-9_.]*|*..*|'') continue ;;
         esac
-        # A delayed removal broadcast must not erase a newer installation.
+        # 遅れて届いた削除通知で再インストール後の複製を消さない。
         [ -n "$(pm path "$package" 2>/dev/null | sed -n 's/^package://p')" ] && continue
-        cleanup_mirrors "$package" '' || exit 3
+        cleanup_mirrors "$package" '' >/dev/null || exit 3
         echo "Removed $package"
     done
     exit 0
@@ -64,8 +77,11 @@ for package in "$@"; do
     done <<EOF
 $paths
 EOF
-    cleanup_mirrors "$package" "$current_dir" || exit 3
-    [ "$module" -eq 1 ] || continue
+    record="$(cleanup_mirrors "$package" "$current_dir")" || exit 3
+    if [ "$module" -ne 1 ]; then
+        [ -z "$record" ] || echo "$record $package"
+        continue
+    fi
 
     while IFS= read -r apk; do
         case "$apk" in
@@ -75,7 +91,7 @@ EOF
         case "$apk" in *..*) continue ;; esac
 
         source="/proc/1/root$apk"
-        [ -f "$source" ] || continue
+        [ -f "$source" ] || exit 3
         if nsenter -t "$vector_pid" -m -- cmp -s "$source" "$apk"; then
             continue
         fi
@@ -91,10 +107,11 @@ EOF
         nsenter -t "$vector_pid" -m -- cmp -s "$source" "$apk" || exit 3
         nsenter -t "$vector_pid" -m -- sh -c ': > "$1/.vector-incfs-guard"' sh "$target_dir" || exit 3
         copied=1
-        echo "Mirrored $package $target_name"
+        record=Mirrored
     done <<EOF
 $paths
 EOF
-
+    # 分割 APK をすべて照合してから、パッケージごとに一行だけ確定する。
+    [ -z "$record" ] || echo "$record $package"
 done
 echo "copied=$copied"

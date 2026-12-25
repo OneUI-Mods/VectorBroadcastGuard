@@ -1,6 +1,6 @@
 package net.ryuya_dev.vectorbroadcastguard
 
-/** Access under the receiver's lock, shared by the AMS call and Binder death callback. */
+/** AMS 呼び出しと Binder 死亡通知の双方から、受信側のロック下で参照する。 */
 internal class ReceiverLifetime {
     var live = true
         private set

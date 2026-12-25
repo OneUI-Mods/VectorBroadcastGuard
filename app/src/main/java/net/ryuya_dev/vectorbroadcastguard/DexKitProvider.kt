@@ -9,8 +9,8 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.Process
-import android.util.Log
 import java.io.File
+import java.util.WeakHashMap
 import org.luckypray.dexkit.DexKitBridge
 
 /**
@@ -34,25 +34,27 @@ class DexKitProvider : ContentProvider() {
                 }
                 val keys = ArrayList<String>(resolved.size)
                 val values = ArrayList<String>(resolved.size)
-                for ((k, v) in resolved) {
-                    keys.add(k)
-                    values.add(v)
+                for ((key, value) in resolved) {
+                    keys.add(key)
+                    values.add(value)
                 }
                 Bundle().apply {
                     putBoolean(KEY_HIT, true)
+                    putInt(KEY_MODULE_VERSION, BuildConfig.VERSION_CODE)
                     putStringArrayList(KEY_KEYS, keys)
                     putStringArrayList(KEY_VALUES, values)
                 }
             }
             METHOD_WARMUP -> {
-                warmupAll(ctx)
-                Bundle().apply { putBoolean(KEY_HIT, true) }
+                val saved = warmupAll(ctx)
+                Bundle().apply { putBoolean(KEY_HIT, saved) }
             }
             METHOD_RESET_CRASH_GUARD -> {
-                val epoch = FrameworkServiceConnection.resetCrashGuard(ctx)
+                val reset = FrameworkServiceConnection.resetCrashGuard(ctx)
                 Bundle().apply {
-                    putBoolean(KEY_HIT, true)
-                    putLong(KEY_RESET_EPOCH, epoch)
+                    putBoolean(KEY_HIT, reset != null)
+                    putBoolean(KEY_REMOTE_SYNCED, reset?.synced == true)
+                    if (reset != null) putLong(KEY_RESET_EPOCH, reset.epoch)
                 }
             }
             METHOD_GUARD_STATUS -> {
@@ -60,7 +62,7 @@ class DexKitProvider : ContentProvider() {
                 Bundle().apply {
                     putBoolean(KEY_HIT, true)
                     putLong(KEY_RESET_EPOCH, epoch)
-                    putBoolean(KEY_REMOTE_BOUND, FrameworkServiceConnection.guardRemotePrefs != null)
+                    putBoolean(KEY_REMOTE_BOUND, FrameworkServiceConnection.current?.guard != null)
                 }
             }
             else -> null
@@ -86,24 +88,26 @@ class DexKitProvider : ContentProvider() {
     ): Int = 0
 
     companion object {
-        private const val TAG = "VectorBroadcastGuard"
         val URI: Uri by lazy { Uri.parse("content://${BuildConfig.APPLICATION_ID}.dexkit") }
         const val METHOD_RESOLVE = "resolve"
         const val METHOD_WARMUP = "warmup"
         const val METHOD_RESET_CRASH_GUARD = "reset_crash_guard"
         const val METHOD_GUARD_STATUS = "guard_status"
         const val KEY_HIT = "hit"
+        const val KEY_MODULE_VERSION = "module_version"
         const val KEY_KEYS = "keys"
         const val KEY_VALUES = "values"
         const val KEY_RESET_EPOCH = "reset_epoch"
         const val KEY_REMOTE_BOUND = "remote_bound"
+        const val KEY_REMOTE_SYNCED = "remote_synced"
         private const val PREFS_NAME = "dexkit_feature_cache"
         private val ALLOWED_FEATURES = BroadcastDexResolvers.ALL_FEATURES
 
         private val scanLock = Any()
 
         @Volatile private var nativeLoaded = false
-        @Volatile internal var remoteCache: SharedPreferences? = null
+        // 失敗後も設定のメモリ上の値は変化し得るため、削除分も含めて次回の再送を保証する。
+        private val unsavedKeys = WeakHashMap<SharedPreferences, MutableSet<String>>()
 
         /** 呼び出し元 UID が system_server またはモジュール自身であることを厳格検証する。 */
         internal fun enforceCallerAllowed(callingUid: Int, myUid: Int) {
@@ -135,7 +139,7 @@ class DexKitProvider : ContentProvider() {
                 feature = feature,
                 jar = jar,
                 prefs = prefs,
-                remote = remoteCache,
+                remote = { FrameworkServiceConnection.current?.dex },
                 scanner = { targetFeature ->
                     ensureNativeLoadedLocked()
                     DexKitBridge.create(jar.path).use { bridge ->
@@ -151,14 +155,14 @@ class DexKitProvider : ContentProvider() {
          * DE ストレージおよび RemotePreferences へ同期 commit() する。
          * resolveInAppProcess と共通ロックで排他同期し、一時例外では負キャッシュを保存しない。
          */
-        internal fun warmupAll(context: Context) {
-            val jar = File(DexFeatureCache.SERVICES_JAR).takeIf { it.isFile && it.canRead() } ?: return
+        internal fun warmupAll(context: Context): Boolean {
+            val jar = File(DexFeatureCache.SERVICES_JAR).takeIf { it.isFile && it.canRead() } ?: return false
             val prefs = dePrefs(context)
-            warmupWithScanner(
+            return warmupWithScanner(
                 features = ALLOWED_FEATURES,
                 jar = jar,
                 prefs = prefs,
-                remote = remoteCache,
+                remote = { FrameworkServiceConnection.current?.dex },
                 batchScanner = { missingFeatures ->
                     ensureNativeLoadedLocked()
                     DexKitBridge.create(jar.path).use { bridge ->
@@ -175,103 +179,107 @@ class DexKitProvider : ContentProvider() {
             )
         }
 
-        /** ユニットテスト用にスキャナ・Prefs を差し替え可能な単一機能解決ロジック。 */
         internal fun resolveWithScanner(
             feature: String,
             jar: File,
             prefs: SharedPreferences,
-            remote: SharedPreferences?,
+            remote: () -> SharedPreferences?,
             scanner: (String) -> Map<String, String>?,
-            warnLogger: (String, Throwable?) -> Unit = ::defaultWarnLog,
-        ): Map<String, String>? = synchronized(scanLock) {
-            val key = DexFeatureCache.buildKey(feature, jar)
-            prefs.getString(key, null)?.let { raw ->
-                DexFeatureCache.decode(raw)?.let { entry ->
-                    mirrorToRemote(remote, key, raw, warnLogger)
-                    return@synchronized entry.bindings.takeIf { entry.ready }
-                }
+            warnLogger: (String, Throwable?) -> Unit = ::logWarning,
+        ): Map<String, String>? {
+            val entries = resolveEntries(setOf(feature), jar, prefs, remote, warnLogger) {
+                mapOf(feature to runCatching { scanner(feature) })
             }
-
-            val scanResult = runCatching { scanner(feature) }
-            if (scanResult.isFailure) {
-                warnLogger("DEXKIT_PROVIDER_FAILED feature=$feature", scanResult.exceptionOrNull())
-                return@synchronized null
-            }
-
-            val found = scanResult.getOrNull().orEmpty()
-            val encoded = DexFeatureCache.encode(found.isNotEmpty(), found)
-            saveEntry(prefs, key, encoded)
-            mirrorToRemote(remote, key, encoded, warnLogger)
-            runCatching { Log.i(TAG, "DEXKIT_RESOLVED feature=$feature bindings=${found.size}") }
-            found.takeIf { it.isNotEmpty() }
+            return entries[feature]?.takeIf { it.ready }?.bindings
         }
 
-        /** ユニットテスト用にスキャナ・Prefs を差し替え可能な一括ウォームアップロジック。 */
         internal fun warmupWithScanner(
             features: Set<String>,
             jar: File,
             prefs: SharedPreferences,
-            remote: SharedPreferences?,
+            remote: () -> SharedPreferences?,
             batchScanner: (List<String>) -> Map<String, Result<Map<String, String>?>>,
-            warnLogger: (String, Throwable?) -> Unit = ::defaultWarnLog,
-        ) = synchronized(scanLock) {
-            val missing = features.filter { feature ->
-                val key = DexFeatureCache.buildKey(feature, jar)
-                val cached = prefs.getString(key, null)
-                if (cached != null) {
-                    mirrorToRemote(remote, key, cached, warnLogger)
-                    false
-                } else {
-                    true
-                }
-            }
-            if (missing.isEmpty()) return@synchronized
+            warnLogger: (String, Throwable?) -> Unit = ::logWarning,
+        ): Boolean = resolveEntries(features, jar, prefs, remote, warnLogger, batchScanner).size == features.size
 
-            val batchResult = runCatching { batchScanner(missing) }
-            if (batchResult.isFailure) {
-                warnLogger("DEXKIT_WARMUP_FAILED", batchResult.exceptionOrNull())
-                return@synchronized
-            }
-
-            for ((feature, featureResult) in batchResult.getOrThrow()) {
-                if (featureResult.isFailure) {
-                    warnLogger("DEXKIT_WARMUP_FEATURE_FAILED feature=$feature", featureResult.exceptionOrNull())
-                    continue
-                }
-                val found = featureResult.getOrNull().orEmpty()
-                val key = DexFeatureCache.buildKey(feature, jar)
-                val encoded = DexFeatureCache.encode(found.isNotEmpty(), found)
-                saveEntry(prefs, key, encoded)
-                mirrorToRemote(remote, key, encoded, warnLogger)
-                runCatching { Log.i(TAG, "DEXKIT_WARMUP feature=$feature bindings=${found.size}") }
-            }
-        }
-
-        internal fun saveEntry(prefs: SharedPreferences, key: String, encoded: String) {
-            val edit = prefs.edit()
-            val prefix = key.substringBefore('|') + "|"
-            for (existing in prefs.all.keys) {
-                if (existing != key && existing.startsWith(prefix)) edit.remove(existing)
-            }
-            edit.putString(key, encoded).commit()
-        }
-
-        private fun mirrorToRemote(
-            remote: SharedPreferences?,
-            key: String,
-            encoded: String,
+        /** 一時的な探索失敗は記録せず、完了した機能だけを保存先ごとにまとめて確定する。 */
+        private fun resolveEntries(
+            features: Set<String>,
+            jar: File,
+            prefs: SharedPreferences,
+            remote: () -> SharedPreferences?,
             warnLogger: (String, Throwable?) -> Unit,
-        ) {
-            if (remote == null) return
-            runCatching { saveEntry(remote, key, encoded) }.onFailure { error ->
-                warnLogger("DEXKIT_REMOTE_MIRROR_FAILED key=$key", error)
+            scan: (List<String>) -> Map<String, Result<Map<String, String>?>>,
+        ): Map<String, DexFeatureCache.CachedEntry> = synchronized(scanLock) {
+            val keys = features.associateWith { DexFeatureCache.buildKey(it, jar) }
+            val resolved = linkedMapOf<String, DexFeatureCache.CachedEntry>()
+            val encoded = linkedMapOf<String, String>()
+            for ((feature, key) in keys) {
+                val raw = prefs.getString(key, null) ?: continue
+                val entry = DexFeatureCache.decode(raw) ?: continue
+                resolved[feature] = entry
+                encoded[key] = raw
             }
+            val missing = features.filterNot(resolved::containsKey)
+            if (missing.isNotEmpty()) {
+                val results = runCatching { scan(missing) }.getOrElse {
+                    warnLogger("DEXKIT_SCAN_FAILED", it)
+                    emptyMap()
+                }
+                for (feature in missing) {
+                    val result = results[feature] ?: continue
+                    if (result.isFailure) {
+                        warnLogger("DEXKIT_SCAN_FAILED feature=$feature", result.exceptionOrNull())
+                        continue
+                    }
+                    val bindings = result.getOrNull().orEmpty()
+                    val ready = bindings.isNotEmpty()
+                    resolved[feature] = DexFeatureCache.CachedEntry(ready, bindings)
+                    encoded[keys.getValue(feature)] = DexFeatureCache.encode(ready, bindings)
+                }
+            }
+            if (encoded.isEmpty()) return@synchronized emptyMap()
+            if (missing.isNotEmpty() || unsavedKeys.containsKey(prefs)) {
+                if (!saveEntries(prefs, encoded, "LOCAL", warnLogger)) return@synchronized emptyMap()
+            }
+            // 探索中に切断や再接続が起こり得るので、保存直前に現在の接続を参照する。
+            remote()?.let { saveEntries(it, encoded, "REMOTE", warnLogger) }
+            resolved
         }
 
-        private fun defaultWarnLog(message: String, error: Throwable?) {
-            runCatching {
-                if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
+        /** 古いキーがなく値も同一なら Editor の作成と Binder 呼び出しを省く。 */
+        private fun saveEntries(
+            prefs: SharedPreferences,
+            entries: Map<String, String>,
+            destination: String,
+            warnLogger: (String, Throwable?) -> Unit,
+        ): Boolean {
+            val dirty = unsavedKeys[prefs]
+            val changed = mutableSetOf<String>()
+            val result = runCatching {
+                val existing = prefs.all
+                val features = entries.keys.mapTo(mutableSetOf()) { it.substringBefore('|') }
+                val candidates = if (dirty.isNullOrEmpty()) existing.keys else existing.keys + dirty
+                val obsolete = candidates.filter {
+                    it !in entries && '|' in it && it.substringBefore('|') in features
+                }
+                val updates = entries.filter { (key, value) -> existing[key] != value || dirty?.contains(key) == true }
+                if (updates.isEmpty() && obsolete.isEmpty()) return true
+                changed.addAll(obsolete)
+                changed.addAll(updates.keys)
+                val editor = prefs.edit()
+                for (key in obsolete) editor.remove(key)
+                for ((key, value) in updates) editor.putString(key, value)
+                editor.commit()
             }
+            if (result.getOrNull() != true) {
+                unsavedKeys.getOrPut(prefs) { mutableSetOf() }.addAll(changed)
+                warnLogger("DEXKIT_${destination}_SAVE_FAILED", result.exceptionOrNull())
+                return false
+            }
+            dirty?.removeAll(changed)
+            if (dirty?.isEmpty() == true) unsavedKeys.remove(prefs)
+            return true
         }
     }
 }

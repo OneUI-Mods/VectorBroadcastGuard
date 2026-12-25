@@ -1,6 +1,5 @@
 package net.ryuya_dev.vectorbroadcastguard
 
-import dev.ryuya.xposedkit.HookTransaction
 import dev.ryuya.xposedkit.HotReloadGate
 import dev.ryuya.xposedkit.PendingOldHooks
 import io.github.libxposed.api.XposedInterface.Chain
@@ -16,9 +15,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class HotReloadTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     private val loader = checkNotNull(javaClass.classLoader)
     private val gate = HotReloadGate().apply { track() }
     private val events = mutableListOf<String>()
@@ -29,8 +33,8 @@ class HotReloadTest {
         hotReloadGate = gate,
         hasReceivers = hasReceivers,
         packageWatcher = watcher,
-        clearPending = { events.add("pending") },
-        cancelHealthy = { events.add("timer") },
+        cancelAttempt = { events.add("cancel") },
+        stopDex = { true },
     )
 
     private fun save(state: ClassLoader) {
@@ -45,10 +49,10 @@ class HotReloadTest {
         assertTrue(controller.retire(::save))
         assertTrue(gate.isRetired)
         assertNull(controller.watcher)
-        assertEquals(listOf("save", "timer", "pending", "watcher"), events)
+        assertEquals(listOf("save", "cancel", "watcher"), events)
 
         assertTrue(controller.retire(::save))
-        assertEquals(listOf("save", "timer", "pending", "watcher", "save"), events)
+        assertEquals(listOf("save", "cancel", "watcher", "save"), events)
     }
 
     @Test
@@ -106,54 +110,116 @@ class HotReloadTest {
     }
 
     @Test
-    fun allOldHooksAreReleasedOnceAfterInstallRegardlessOfResult() {
+    fun failedReinstallPropagatesCauseAndPreservesHostForNextUpdate() {
         val pending = PendingOldHooks()
-        for (outcome in listOf(true, false, null)) {
-            events.clear()
-            val param = reloadParam()
-            val install: (ClassLoader) -> Boolean = { state ->
-                assertSame(loader, state)
-                events.add("install")
-                outcome ?: error("登録失敗")
-            }
-            if (outcome == null) {
-                assertThrows(IllegalStateException::class.java) { pending.reinstall(param, install) }
-            } else {
-                assertEquals(outcome, pending.reinstall(param, install))
-            }
-            assertEquals(listOf("install", "first", "second"), events)
-            assertEquals(0, pending.unhookAll())
+        val failure = IllegalStateException("登録失敗")
+        var calls = 0
+        val state = HotReloadState(pending) { host ->
+            assertSame(loader, host)
+            events.add("install")
+            if (calls++ == 0) throw failure
+            controller()
         }
+        assertFalse(state.retire(::save))
+        val thrown = assertThrows(IllegalStateException::class.java) { state.reinstall(reloadParam()) }
+        assertSame(failure, thrown)
+        assertEquals(listOf("install", "first", "second"), events)
+        assertEquals(0, pending.unhookAll())
+        assertTrue(state.retire(::save))
+        assertEquals("save", events.last())
+
+        events.clear()
+        state.reinstall(reloadParam())
+        assertEquals(listOf("install", "first", "second"), events)
+        assertTrue(state.retire(::save))
+        assertTrue(gate.isFullyRetired)
+        assertEquals(2, calls)
     }
 
     @Test
-    fun skippedInstallAlsoReleasesOldHooks() {
+    fun invalidStateCannotReportSuccessOrLeaveOldHooks() {
         val pending = PendingOldHooks()
-        val skipped = listOf(reloadParam(systemServer = false), reloadParam(state = "invalid"), reloadParam(state = null))
-        for (param in skipped) {
+        val state = HotReloadState(pending) { error("登録対象外です") }
+        for (param in listOf(reloadParam(systemServer = false), reloadParam(state = "invalid"), reloadParam(state = null))) {
             events.clear()
-            assertFalse(pending.reinstall(param) { error("登録対象外です") })
+            assertThrows(IllegalStateException::class.java) { state.reinstall(param) }
             assertEquals(listOf("first", "second"), events)
             assertEquals(0, pending.pendingCount)
         }
+        assertFalse(state.retire(::save))
     }
 
     @Test
-    fun installationFailureRollsBackHooksAndWatcherInReverseOrder() {
-        val transaction = HookTransaction()
+    fun timeoutKeepsHooksActiveAndFailedRequiredCleanupMustBeRetried() {
+        var idle = false
+        var cancelled = 0
+        var removals = 0
+        val controller = HotReloadController(
+            loader, gate, { false },
+            packageWatcher = Runnable { if (++removals == 1) error("監視解除失敗") },
+            cancelAttempt = { cancelled++; true },
+            stopDex = { idle },
+        )
+        assertFalse(controller.retire(::save))
+        assertFalse(gate.isRetired)
+        assertTrue(events.isEmpty())
+        assertEquals(0, cancelled)
+        idle = true
+        assertFalse(controller.retire(::save))
+        assertTrue(gate.isRetired)
+        assertFalse(gate.isFullyRetired)
+        assertTrue(controller.retire(::save))
+        assertTrue(gate.isFullyRetired)
+        assertEquals(2, removals)
+        assertEquals(1, cancelled)
+        assertEquals(listOf("save", "save"), events)
+    }
+
+    @Test
+    fun registrationAndTimerFailuresRollBackWithoutAccumulatingCrashes() {
+        val guard = SystemServerCrashGuard(tempFolder.newFile("guard.properties"), 23, "fp")
         val failure = IllegalStateException("登録失敗")
+        repeat(8) { index ->
+            val attempt = checkNotNull(guard.beginAttempt())
+            events.clear()
+            val thrown = assertThrows(IllegalStateException::class.java) {
+                attempt.registerHooks { transaction ->
+                    transaction.addCleanup { watcher.run() }
+                    if (index % 4 == 0) throw failure
+                    transaction.addHook(hook("first"))
+                    if (index % 4 == 1) throw failure
+                    transaction.addHook(hook("second"))
+                    if (index % 4 == 2) throw failure
+                    attempt.scheduleHealthyWith { _, _ -> throw failure }
+                }
+            }
+            assertSame(failure, thrown)
+            val expected = when (index % 4) {
+                0 -> listOf("watcher")
+                1 -> listOf("first", "watcher")
+                else -> listOf("second", "first", "watcher")
+            }
+            assertEquals(expected, events)
+            val state = checkNotNull(guard.readState())
+            assertFalse(state.pending)
+            assertFalse(state.blocked)
+            assertEquals(0, state.consecutiveFailures)
+        }
+    }
+
+    @Test
+    fun incompleteRollbackKeepsPendingAndRecordsCleanupFailure() {
+        val guard = SystemServerCrashGuard(tempFolder.newFile("guard.properties"), 23, "fp")
+        val attempt = checkNotNull(guard.beginAttempt())
         val thrown = assertThrows(IllegalStateException::class.java) {
-            transaction.commitOrRollback<Unit> {
-                transaction.addCleanup { watcher.run() }
-                transaction.addHook(hook("first"))
-                transaction.addHook(hook("second"))
-                throw failure
+            attempt.registerHooks<Unit> { transaction ->
+                transaction.addCleanup { error("解除失敗") }
+                error("登録失敗")
             }
         }
-        assertSame(failure, thrown)
-        assertEquals(listOf("second", "first", "watcher"), events)
-        transaction.rollback()
-        assertEquals(listOf("second", "first", "watcher"), events)
+        assertEquals("登録失敗", thrown.message)
+        assertEquals("解除失敗", thrown.suppressed.single().message)
+        assertTrue(guard.readState()!!.pending)
     }
 
     private fun reloadParam(systemServer: Boolean = true, state: Any? = loader): HotReloadedParam =

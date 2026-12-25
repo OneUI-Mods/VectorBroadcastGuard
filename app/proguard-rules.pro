@@ -28,17 +28,13 @@
     static void onBinderReceived(android.os.IBinder);
 }
 -keep interface io.github.libxposed.service.I* { *; }
--keep class io.github.libxposed.service.I*$* { *; }
+-keep class io.github.libxposed.service.I*$Stub { *; }
+-keep class io.github.libxposed.service.I*$Stub$Proxy { *; }
 -keep class io.github.libxposed.service.* implements android.os.Parcelable {
     public static final ** CREATOR;
 }
 
-# DexKit JNI (libdexkit.so) から直接参照される native メソッドを保持
--keep class org.luckypray.dexkit.** {
-    native <methods>;
-}
-
-# compileOnly 依存（libxposed API / hidden-api / DexKit）に対する警告抑止
+# DexKit の JNI 境界は同梱ルールに委ね、任意依存と非公開 API の警告を抑止する。
 -dontwarn io.github.libxposed.**
 -dontwarn org.luckypray.dexkit.**
 -dontwarn android.app.**

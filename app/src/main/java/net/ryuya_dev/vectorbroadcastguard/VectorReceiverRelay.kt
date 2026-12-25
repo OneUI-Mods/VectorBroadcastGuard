@@ -11,9 +11,11 @@ import android.os.RemoteException
 import android.os.SystemClock
 import android.util.Log
 
-/** The registration in ActivityManager points here. Cross-process delivery stays on the worker. */
+/** ActivityManager にはこのリレーを登録し、別プロセスへの配信はワーカーで行う。 */
 internal class VectorReceiverRelay(
     private val remote: IIntentReceiver,
+    private val callerPid: Int,
+    private val callerUid: Int,
     private val worker: Handler,
     private val unregister: (VectorReceiverRelay) -> Unit,
     private val finishAbandoned: (VectorReceiverRelay) -> Unit,
@@ -29,6 +31,11 @@ internal class VectorReceiverRelay(
 
     override fun asBinder(): IBinder = this
 
+    /** 同じ受信先の登録が生きている間だけ呼び出し元の確認結果を再利用する。 */
+    fun matchesCaller(pid: Int, uid: Int): Boolean = synchronized(lock) {
+        pid == callerPid && uid == callerUid && lifetime.live && binder.isBinderAlive
+    }
+
     fun beginRegistration(): Boolean = synchronized(lock) {
         if (!lifetime.live) return@synchronized false
         if (!binder.isBinderAlive) {
@@ -40,7 +47,7 @@ internal class VectorReceiverRelay(
                 binder.linkToDeath(this, 0)
                 listeningForDeath = true
             } catch (_: RemoteException) {
-                // No local registration has been created for this receiver.
+                // この時点ではまだ受信側をローカルに登録していない。
                 closeLocked()
                 return@synchronized false
             }
@@ -71,6 +78,7 @@ internal class VectorReceiverRelay(
         worker.post {
             if (listeningForDeath) {
                 runCatching { binder.unlinkToDeath(this, 0) }
+                    .onFailure { logWarning("Could not unlink Vector receiver", it) }
             }
             runCatching { unregister(this) }
                 .onFailure { Log.w(TAG, "Could not unregister a closed Vector receiver", it) }
@@ -88,7 +96,7 @@ internal class VectorReceiverRelay(
     ) {
         synchronized(lock) {
             if (!lifetime.live) {
-                // A broadcast can already hold the receiver by the time AMS unregisters it.
+                // AMS が登録を解除する前に受信先が確定している場合がある。
                 worker.post(::finishAbandonedDelivery)
                 return
             }
@@ -104,7 +112,7 @@ internal class VectorReceiverRelay(
                 try {
                     remote.performReceive(intent, resultCode, data, extras, ordered, sticky, sendingUser)
                 } catch (_: DeadObjectException) {
-                    // A process may exit between our local liveness check and the Binder send.
+                    // 生存確認から Binder 送信までの間に送信先が終了する場合がある。
                     close()
                 } catch (error: Exception) {
                     Log.w(TAG, "Could not forward a Vector notification", error)

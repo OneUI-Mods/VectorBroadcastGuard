@@ -1,5 +1,6 @@
 package net.ryuya_dev.vectorbroadcastguard
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit
 class InstallRepairReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        if (action == Intent.ACTION_PACKAGE_ADDED && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
         if (action == ACTION_REPAIR || action == ACTION_CLEANUP) {
             if (sentFromUid != Process.INVALID_UID &&
                 sentFromUid !in setOf(Process.SYSTEM_UID, Process.ROOT_UID)
@@ -35,9 +37,16 @@ class InstallRepairReceiver : BroadcastReceiver() {
                 Log.w(TAG, "Rejected crash guard reset request from uid=$sentFromUid")
                 return
             }
-            val nextEpoch = FrameworkServiceConnection.resetCrashGuard(context)
-            resultData = "reset_epoch=$nextEpoch"
-            Log.i(TAG, "CRASH_GUARD_MANUAL_RESET epoch=$nextEpoch")
+            val reset = FrameworkServiceConnection.resetCrashGuard(context)
+            if (reset == null) {
+                resultCode = Activity.RESULT_CANCELED
+                resultData = "reset_failed"
+                Log.w(TAG, "CRASH_GUARD_MANUAL_RESET_FAILED")
+                return
+            }
+            resultCode = Activity.RESULT_OK
+            resultData = "reset_epoch=${reset.epoch} remote_synced=${reset.synced}"
+            Log.i(TAG, "CRASH_GUARD_MANUAL_RESET $resultData")
             return
         }
 
@@ -47,10 +56,8 @@ class InstallRepairReceiver : BroadcastReceiver() {
                 DexKitProvider.warmupAll(context.applicationContext ?: context)
             }
             val packages = when (action) {
-                Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REPLACED ->
-                    listOfNotNull(intent.data?.schemeSpecificPart)
-                ACTION_REPAIR, ACTION_CLEANUP -> listOfNotNull(intent.data?.schemeSpecificPart)
-                Intent.ACTION_PACKAGE_FULLY_REMOVED ->
+                Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REPLACED,
+                Intent.ACTION_PACKAGE_FULLY_REMOVED, ACTION_REPAIR, ACTION_CLEANUP ->
                     listOfNotNull(intent.data?.schemeSpecificPart)
                 Intent.ACTION_BOOT_COMPLETED,
                 Intent.ACTION_MY_PACKAGE_REPLACED ->
@@ -81,16 +88,12 @@ class InstallRepairReceiver : BroadcastReceiver() {
             .start()
         val result = runProcessWithInput(process, script)
         val output = result.output.trim()
+        recordCompletedPackages(mirrorPrefs(context), packages, result)
         when {
             result.timedOut -> Log.w(TAG, "Root repair timed out")
             result.exitCode != 0 -> Log.w(TAG, "Vector incremental repair failed (${result.exitCode}): $output")
             result.ioError != null -> Log.w(TAG, "Root repair I/O failed", result.ioError)
-            else -> {
-                // 出力上限で途切れたパッケージ名を別のパッケージとして記録しない。
-                val records = if (result.truncated) result.output.substringBeforeLast('\n', "") else output
-                recordMirrors(mirrorPrefs(context), records)
-                Log.i(TAG, "Vector incremental repair: $output")
-            }
+            else -> Log.i(TAG, "Vector incremental repair: $output")
         }
     }
 
@@ -106,6 +109,7 @@ class InstallRepairReceiver : BroadcastReceiver() {
         )
         private val PACKAGE_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
         private val mirrorPrefsLock = Any()
+        private var pendingMirrorWrite: SharedPreferences? = null
         private val repairExecutor = ThreadPoolExecutor(
             1, 1, 30L, TimeUnit.SECONDS, LinkedBlockingQueue(),
             ThreadFactory { task -> Thread(task, "VectorInstallRepair") },
@@ -122,14 +126,14 @@ class InstallRepairReceiver : BroadcastReceiver() {
                     try {
                         task()
                     } catch (error: Exception) {
-                        runCatching { Log.w(TAG, "Could not repair Vector's incremental APK view", error) }
+                        logWarning("Could not repair Vector's incremental APK view", error)
                     } finally {
                         finish()
                     }
                 }
             } catch (error: Exception) {
                 finish()
-                runCatching { Log.w(TAG, "Could not schedule incremental APK repair", error) }
+                logWarning("Could not schedule incremental APK repair", error)
             }
         }
 
@@ -137,22 +141,33 @@ class InstallRepairReceiver : BroadcastReceiver() {
             prefs.getStringSet("packages", emptySet()).orEmpty().toList()
         }
 
-        internal fun recordMirrors(prefs: SharedPreferences, result: String) {
+        /** 後続の失敗や出力の切り詰めがあっても、改行まで届いた対象パッケージの結果を反映する。 */
+        internal fun recordCompletedPackages(prefs: SharedPreferences, packages: List<String>, result: ProcessRunResult) {
+            val complete = result.output.substringBeforeLast('\n', "")
+            if (complete.isNotEmpty()) recordMirrors(prefs, complete, packages.toSet())
+        }
+
+        internal fun recordMirrors(prefs: SharedPreferences, result: String, requested: Set<String>? = null) {
             synchronized(mirrorPrefsLock) {
                 val tracked = prefs.getStringSet("packages", emptySet()).orEmpty().toMutableSet()
+                var changed = false
                 result.lineSequence().forEach { line ->
-                    val packageName = line.substringAfter(' ', "").substringBefore(' ')
-                    if (PACKAGE_NAME.matches(packageName)) {
-                        when {
-                            line.startsWith("Cleaned ") || line.startsWith("Removed ") -> tracked.remove(packageName)
-                            line.startsWith("Mirrored ") -> tracked.add(packageName)
-                        }
+                    val packageName = line.substringAfter(' ', "")
+                    if (!PACKAGE_NAME.matches(packageName) || requested != null && packageName !in requested) return@forEach
+                    val updated = when (line.substringBefore(' ')) {
+                        "Cleaned", "Removed" -> tracked.remove(packageName)
+                        "Mirrored" -> tracked.add(packageName)
+                        else -> false
                     }
+                    if (updated) changed = true
                 }
-                // ブロードキャスト完了直後にプロセスが終了しても、更新を失わないようにする。
+                if (!changed && pendingMirrorWrite !== prefs) return
+                // 保存に失敗するとメモリ上だけ一致する場合があるため、次回も確定を試みる。
+                pendingMirrorWrite = prefs
                 check(prefs.edit().putStringSet("packages", HashSet(tracked)).commit()) {
                     "Could not persist mirrored packages"
                 }
+                pendingMirrorWrite = null
             }
         }
     }

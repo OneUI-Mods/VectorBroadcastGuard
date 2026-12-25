@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Process
 import android.util.Log
-import dev.ryuya.xposedkit.HookTransaction
 import dev.ryuya.xposedkit.HotReloadGate
 import dev.ryuya.xposedkit.PendingOldHooks
 import dev.ryuya.xposedkit.ProcessGuards
@@ -25,10 +24,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 class HookEntry : XposedModule() {
     private var processName: String? = null
     private var systemServerProcess: Boolean? = null
-    private val pendingOldHooks = PendingOldHooks(::logCleanupFailure)
-
-    @Volatile
-    private var generation: HotReloadController? = null
+    private val state = HotReloadState(PendingOldHooks(::logCleanupFailure), ::install)
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
@@ -41,91 +37,69 @@ class HookEntry : XposedModule() {
             ProcessGuards.isEligibleSystemProcess(processName, param.isFirstPackage) ||
             (systemServerProcess == null && param.isFirstPackage)
         if (isSystem && param.packageName == "android" &&
-            Process.myUid() == Process.SYSTEM_UID && generation?.loader == null
+            Process.myUid() == Process.SYSTEM_UID
         ) {
-            install(param.classLoader)
+            // 初回登録の失敗はホストへ伝播させず、次の更新で再試行する。
+            runCatching { state.start(param.classLoader) }
+                .onFailure { Log.w(TAG, "Could not install the receiver lifecycle hook", it) }
         }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean =
-        generation?.retire(param::setSavedInstanceState) ?: false
+        state.retire(param::setSavedInstanceState)
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        if (pendingOldHooks.reinstall(param, ::install)) {
-            Log.i(
-                TAG,
-                "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}",
-            )
-        }
+        state.reinstall(param)
+        Log.i(
+            TAG,
+            "ONEUI_MODS_HOT_RELOAD package=${BuildConfig.APPLICATION_ID} version=${BuildConfig.VERSION_CODE} pid=${Process.myPid()}",
+        )
     }
 
     @SuppressLint("BlockedPrivateApi")
-    @Synchronized
-    private fun install(classLoader: ClassLoader): Boolean {
-        if (generation != null) return false
-        Log.i(TAG, "System-server entry sdk=${Build.VERSION.SDK_INT} build=${Build.DISPLAY}")
-        // 機種名・単一SDK縛りは廃止し、Android 16+ で DexKit／ランタイム契約検証により安全に適用する。
-        if (Build.VERSION.SDK_INT < 36) return false
-        return runCatching {
+    private fun install(classLoader: ClassLoader): HotReloadController {
+        check(Build.VERSION.SDK_INT >= 36) { "未対応の Android バージョンです" }
+        // 抑止の解除判定に必要な世代だけを先に取得する。DexKit 用の取得はワーカーが行う。
+        val guardRemote = runCatching { getRemotePreferences(SystemServerCrashGuard.REMOTE_GROUP) }.getOrNull()
+        val resetEpoch = SystemServerCrashGuard.readRemoteResetEpoch(guardRemote)
+        val attempt = checkNotNull(SystemServerCrashGuard.default.beginAttempt(resetEpoch)) {
+            "CrashGuard により登録を抑止しました resetEpoch=$resetEpoch"
+        }
+        val (generation, cache) = attempt.registerHooks { transaction ->
             val activityThreadClass = classLoader.loadClass("android.app.ActivityThread")
             val activityThread = activityThreadClass.getDeclaredMethod("currentActivityThread").invoke(null)
             val systemContext = activityThreadClass.getDeclaredMethod("getSystemContext")
                 .invoke(activityThread) as Context
             val backgroundThread = classLoader.loadClass("com.android.internal.os.BackgroundThread")
             val worker = backgroundThread.getDeclaredMethod("getHandler").invoke(null) as Handler
-
-            // system_server 側の非同期解決と RemotePreferences 参照を初期化（登録スレッドで同期 IPC は行わない）。
-            val dexRemote = runCatching { getRemotePreferences(DexFeatureCache.REMOTE_GROUP) }.getOrNull()
-            DexFeatureCache.configure(systemContext, dexRemote)
-
-            val guardRemote = runCatching { getRemotePreferences(SystemServerCrashGuard.REMOTE_GROUP) }.getOrNull()
-            val resetEpoch = SystemServerCrashGuard.readRemoteResetEpoch(guardRemote)
-            SystemServerCrashGuard.cancelScheduledHealthy()
-            if (!SystemServerCrashGuard.default.beginAttempt(resetEpoch)) {
-                Log.w(TAG, "CrashGuard suppressed system_server hook installation resetEpoch=$resetEpoch")
-                return@runCatching false
-            }
-
-            val gate = HotReloadGate(::logCleanupFailure)
-            gate.track()
-            val transaction = HookTransaction(::logCleanupFailure)
+            val gate = HotReloadGate(::logCleanupFailure).apply { track() }
+            val cache = DexFeatureCache.session(systemContext) { getRemotePreferences(DexFeatureCache.REMOTE_GROUP) }
+            transaction.addCleanup { check(cache.awaitRetire()) }
             val packageWatcher = PackageUpdateWatcher(systemContext, worker)
-            val next = transaction.commitOrRollback {
-                transaction.addCleanup { packageWatcher.run() }
-                packageWatcher.register()
-                val hooks = VectorBroadcastRegistry(this, classLoader, gate)
-                hooks.install(transaction)
-                HotReloadController(
-                    loader = classLoader,
-                    hotReloadGate = gate,
-                    hasReceivers = hooks::hasReceivers,
-                    packageWatcher = packageWatcher,
-                    clearPending = { SystemServerCrashGuard.default.clearPendingForHotReload() },
-                    cancelHealthy = { SystemServerCrashGuard.cancelScheduledHealthy() },
-                )
-            }
-
-            // 予約中の退避を避け、予約に失敗しても確定済みのフックを管理できるようにする。
-            val scheduled = runCatching {
-                SystemServerCrashGuard.scheduleHealthy(worker) {
-                    SystemServerCrashGuard.default.markHealthy()
-                }
-            }
-            generation = next
-            scheduled.onFailure { Log.w(TAG, "Could not schedule CrashGuard health check", it) }
-            Log.i(TAG, "Vector receiver lifecycle hook ready build=${BuildConfig.VERSION_CODE}")
-            true
-        }.getOrElse { error ->
-            Log.w(TAG, "Could not install the receiver lifecycle hook", error)
-            false
+            transaction.addCleanup { packageWatcher.run() }
+            packageWatcher.register()
+            val hooks = VectorBroadcastRegistry(this, classLoader, gate, cache)
+            hooks.install(transaction)
+            attempt.scheduleHealthy(worker)
+            HotReloadController(
+                loader = classLoader,
+                hotReloadGate = gate,
+                hasReceivers = hooks::hasReceivers,
+                packageWatcher = packageWatcher,
+                cancelAttempt = attempt::cancel,
+                stopDex = { cache.awaitRetire() },
+            ) to cache
         }
+        cache.start()
+        Log.i(TAG, "Vector receiver lifecycle hook ready build=${BuildConfig.VERSION_CODE}")
+        return generation
     }
 
     private companion object {
         const val TAG = "VectorBroadcastGuard"
 
         fun logCleanupFailure(error: Throwable) {
-            runCatching { Log.w(TAG, "Could not release a hook or watcher", error) }
+            logWarning("Could not release a hook or watcher", error)
         }
     }
 }

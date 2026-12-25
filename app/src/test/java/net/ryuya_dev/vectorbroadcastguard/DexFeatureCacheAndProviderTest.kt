@@ -3,10 +3,10 @@ package net.ryuya_dev.vectorbroadcastguard
 import android.content.SharedPreferences
 import java.io.File
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -14,7 +14,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -22,11 +21,6 @@ import org.junit.rules.TemporaryFolder
 class DexFeatureCacheAndProviderTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
-
-    @Before
-    fun setUp() {
-        DexFeatureCache.clearMemoryForTest()
-    }
 
     @Test
     fun buildKeyIncludesSchemaVersionModuleVersionAndFingerprint() {
@@ -68,93 +62,89 @@ class DexFeatureCacheAndProviderTest {
     }
 
     @Test
-    fun resolveUsesSyncCachesOnlyAndDispatchesAsyncOnMiss() {
-        val dispatched = mutableListOf<Pair<String, String>>()
-        val miss = DexFeatureCache.resolveInternal(
-            feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
-            key = "broadcast_controller|s2|v17|fp|1|1|/jar",
-            remoteReader = { null },
-            diskReader = { null },
-            asyncDispatcher = { feature, key -> dispatched.add(feature to key) },
-        )
-        assertNull(miss)
-        assertEquals(1, dispatched.size)
-
-        // RemotePreferences にヒットすればディスクや非同期 IPC を呼ばずに返す。
-        var diskCalled = false
-        val remoteHit = DexFeatureCache.resolveInternal(
-            feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
-            key = "broadcast_controller|s2|v17|fp|2|2|/jar",
-            remoteReader = {
-                DexFeatureCache.CachedEntry(
-                    ready = true,
-                    bindings = mapOf("controller" to "com.android.server.am.BroadcastController"),
-                )
+    fun registrationReadsDiskOnlyAndRemoteHitIsPersistedByWorker() {
+        val jar = tempFolder.newFile("services.jar")
+        val disk = tempFolder.newFile("dexkit.properties")
+        val key = DexFeatureCache.buildKey("remote", jar)
+        val remote = InMemorySharedPreferences()
+        remote.edit().putString(key, "ready\ncontroller=Remote").commit()
+        val diskEntry = DexFeatureCache.CachedEntry(true, mapOf("controller" to "Disk"))
+        DexFeatureCache.writeDiskToFile(disk, DexFeatureCache.buildKey("disk", jar), diskEntry)
+        val entered = CountDownLatch(1)
+        val lookupThread = AtomicReference<Thread>()
+        val fetches = AtomicInteger()
+        val cache = DexFeatureCache.Session(
+            remoteProvider = {
+                lookupThread.set(Thread.currentThread())
+                entered.countDown()
+                remote
             },
-            diskReader = {
-                diskCalled = true
-                null
-            },
-            asyncDispatcher = { _, _ -> fail("ヒット時に非同期 IPC を起動してはならない") },
+            fetcher = { fetches.incrementAndGet(); null },
+            diskFile = disk,
         )
-        assertFalse(diskCalled)
-        assertEquals("com.android.server.am.BroadcastController", remoteHit?.get("controller"))
+        assertEquals("Disk", cache.resolve("disk", jar)?.get("controller"))
+        assertNull(cache.resolve("remote", jar))
+        assertNull(lookupThread.get())
+        cache.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        assertTrue(lookupThread.get() !== Thread.currentThread())
+        assertTrue(cache.awaitRetire(5_000))
+        assertEquals(0, fetches.get())
+        assertEquals("Remote", DexFeatureCache.readDiskFromFile(disk, key)?.bindings?.get("controller"))
     }
 
     @Test
-    fun asyncResolveWritesDiskAtomicallyAndDeduplicatesInFlightKey() {
-        val cacheFile = File(tempFolder.root, "dexkit.properties")
-        val key = "broadcast_controller|s2|v17|fp|10|20|/jar"
-        val fetchCount = AtomicInteger(0)
-        val gate = CountDownLatch(1)
+    fun retirementRejectsNewWorkAndWaitsForInFlightDiskWrite() {
+        val jar = tempFolder.newFile("services.jar")
+        val disk = File(tempFolder.root, "dexkit.properties")
+        val key = DexFeatureCache.buildKey("first", jar)
         val entered = CountDownLatch(1)
-        val done = CountDownLatch(1)
-        val pool = Executors.newSingleThreadExecutor()
-        try {
-            val executor = Executor { task ->
-                pool.execute {
-                    task.run()
-                    done.countDown()
-                }
-            }
-            val fetcher: (String) -> DexFeatureCache.CachedEntry? = {
-                fetchCount.incrementAndGet()
+        val release = CountDownLatch(1)
+        val fetched = mutableListOf<String>()
+        val cache = DexFeatureCache.Session(
+            remoteProvider = { null },
+            fetcher = { feature ->
+                fetched.add(feature)
                 entered.countDown()
-                gate.await(5, TimeUnit.SECONDS)
-                DexFeatureCache.CachedEntry(
-                    ready = true,
-                    bindings = mapOf("controller" to "com.android.server.am.BroadcastController"),
-                )
-            }
-            DexFeatureCache.scheduleAsyncResolveForTest(
-                feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
-                key = key,
-                executor = executor,
-                fetcher = fetcher,
-                diskFile = cacheFile,
-            )
+                release.await(5, TimeUnit.SECONDS)
+                DexFeatureCache.CachedEntry(true, mapOf("controller" to "First"))
+            },
+            diskFile = disk,
+        )
+        try {
+            cache.start()
+            cache.resolve("first", jar)
             assertTrue(entered.await(5, TimeUnit.SECONDS))
-            // 同一キー実行中は重複投入されない。
-            DexFeatureCache.scheduleAsyncResolveForTest(
-                feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
-                key = key,
-                executor = executor,
-                fetcher = fetcher,
-                diskFile = cacheFile,
-            )
-            gate.countDown()
-            assertTrue(done.await(5, TimeUnit.SECONDS))
-            assertEquals(1, fetchCount.get())
-
-            val onDisk = DexFeatureCache.readDiskFromFile(cacheFile, key)
-            assertNotNull(onDisk)
-            assertTrue(onDisk!!.ready)
-            assertEquals("com.android.server.am.BroadcastController", onDisk.bindings["controller"])
-            assertFalse(File("${cacheFile.path}.tmp").exists())
+            cache.resolve("first", jar)
+            cache.resolve("queued", jar)
+            assertFalse(cache.awaitRetire(10))
+            cache.resolve("late", jar)
+            assertFalse(disk.exists())
         } finally {
-            gate.countDown()
-            pool.shutdownNow()
+            release.countDown()
+            assertTrue(cache.awaitRetire(5_000))
         }
+        cache.start()
+        cache.resolve("after", jar)
+        assertTrue(cache.awaitRetire(0))
+        assertEquals(listOf("first"), fetched)
+        assertEquals("First", DexFeatureCache.readDiskFromFile(disk, key)?.bindings?.get("controller"))
+        assertFalse(File("${disk.path}.tmp").exists())
+    }
+
+    @Test
+    fun rollbackBeforeCommitNeverStartsRemoteLookup() {
+        val jar = tempFolder.newFile("services.jar")
+        val calls = AtomicInteger()
+        val cache = DexFeatureCache.Session(
+            { calls.incrementAndGet(); null },
+            { calls.incrementAndGet(); null },
+            tempFolder.newFile("dexkit.properties"),
+        )
+        cache.resolve("feature", jar)
+        assertTrue(cache.awaitRetire())
+        cache.start()
+        assertEquals(0, calls.get())
     }
 
     @Test
@@ -204,7 +194,7 @@ class DexFeatureCacheAndProviderTest {
             feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
             jar = jar,
             prefs = localPrefs,
-            remote = remotePrefs,
+            remote = { remotePrefs },
             scanner = { throw UnsatisfiedLinkError("libdexkit missing") },
             warnLogger = { _, _ -> },
         )
@@ -218,7 +208,7 @@ class DexFeatureCacheAndProviderTest {
             feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
             jar = jar,
             prefs = localPrefs,
-            remote = remotePrefs,
+            remote = { remotePrefs },
             scanner = { mapOf("controller" to "com.android.server.am.BroadcastController") },
             warnLogger = { _, _ -> },
         )
@@ -240,7 +230,7 @@ class DexFeatureCacheAndProviderTest {
             features = BroadcastDexResolvers.ALL_FEATURES,
             jar = jar,
             prefs = localPrefs,
-            remote = remotePrefs,
+            remote = { remotePrefs },
             batchScanner = { missing ->
                 mapOf(
                     BroadcastDexResolvers.FEATURE_CONTROLLER to Result.failure(RuntimeException("io glitch")),
@@ -272,7 +262,7 @@ class DexFeatureCacheAndProviderTest {
                     features = setOf(BroadcastDexResolvers.FEATURE_CONTROLLER),
                     jar = jar,
                     prefs = localPrefs,
-                    remote = remotePrefs,
+                    remote = { remotePrefs },
                     batchScanner = {
                         if (activeScans.incrementAndGet() > 1) overlapDetected.incrementAndGet()
                         warmupEntered.countDown()
@@ -293,7 +283,7 @@ class DexFeatureCacheAndProviderTest {
                     feature = BroadcastDexResolvers.FEATURE_CONTROLLER,
                     jar = jar,
                     prefs = localPrefs,
-                    remote = remotePrefs,
+                    remote = { remotePrefs },
                     scanner = {
                         if (activeScans.incrementAndGet() > 1) overlapDetected.incrementAndGet()
                         activeScans.decrementAndGet()
@@ -315,9 +305,85 @@ class DexFeatureCacheAndProviderTest {
         }
     }
 
+    @Test
+    fun warmupBatchesBothStoresAndSkipsIdenticalMirrorsUnlessThereAreObsoleteKeys() {
+        val jar = tempFolder.newFile("services.jar")
+        val local = InMemorySharedPreferences()
+        val remote = InMemorySharedPreferences()
+        var scans = 0
+        fun warmup() = DexKitProvider.warmupWithScanner(
+            BroadcastDexResolvers.ALL_FEATURES, jar, local, { remote },
+            batchScanner = { missing ->
+                scans++
+                missing.associateWith { Result.success(mapOf("name" to it)) }
+            },
+        )
+        assertTrue(warmup())
+        assertEquals(1, local.commitCount)
+        assertEquals(1, remote.commitCount)
+        assertEquals(2, remote.all.size)
+        assertTrue(warmup())
+        assertEquals(1, local.commitCount)
+        assertEquals(1, remote.commitCount)
+        val oldKey = "${BroadcastDexResolvers.FEATURE_CONTROLLER}|old"
+        remote.edit().putString(oldKey, "obsolete").commit()
+        assertTrue(warmup())
+        assertEquals(3, remote.commitCount)
+        assertFalse(remote.contains(oldKey))
+        assertEquals(1, scans)
+    }
+
+    @Test
+    fun warmupReportsLocalFailureAndRetriesBeforeMirroring() {
+        val jar = tempFolder.newFile("services.jar")
+        val local = InMemorySharedPreferences()
+        val remote = InMemorySharedPreferences()
+        fun warmup() = DexKitProvider.warmupWithScanner(
+            BroadcastDexResolvers.ALL_FEATURES, jar, local, { remote },
+            batchScanner = { missing -> missing.associateWith { Result.success(null) } },
+        )
+        local.commitSucceeds = false
+        assertFalse(warmup())
+        assertEquals(0, remote.commitCount)
+        local.commitSucceeds = true
+        assertTrue(warmup())
+        assertEquals(2, local.commitCount)
+        assertEquals(1, remote.commitCount)
+        assertEquals(2, remote.all.size)
+    }
+
+    @Test
+    fun failedCommitsCannotBeHiddenByInMemoryCacheHits() {
+        val jar = tempFolder.newFile("services.jar")
+        val local = InMemorySharedPreferences()
+        val remote = InMemorySharedPreferences()
+        val warnings = mutableListOf<String>()
+        fun resolve() = DexKitProvider.resolveWithScanner(
+            "feature", jar, local, { remote },
+            scanner = { mapOf("name" to "Class") },
+            warnLogger = { message, _ -> warnings.add(message) },
+        )
+        local.commitSucceeds = false
+        assertNull(resolve())
+        assertEquals(0, remote.commitCount)
+        assertTrue(warnings.contains("DEXKIT_LOCAL_SAVE_FAILED"))
+        local.commitSucceeds = true
+        remote.commitSucceeds = false
+        assertEquals("Class", resolve()?.get("name"))
+        assertEquals(2, local.commitCount)
+        assertEquals(1, remote.commitCount)
+        assertTrue(warnings.contains("DEXKIT_REMOTE_SAVE_FAILED"))
+        remote.commitSucceeds = true
+        assertEquals("Class", resolve()?.get("name"))
+        assertEquals(2, remote.commitCount)
+        assertEquals("Class", resolve()?.get("name"))
+        assertEquals(2, remote.commitCount)
+    }
+
     /** ユニットテスト用のインメモリ SharedPreferences（commit / apply 呼び出し回数も追跡）。 */
     internal class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
+        var commitSucceeds = true
         var commitCount: Int = 0
             private set
         var applyCount: Int = 0
@@ -387,8 +453,9 @@ class DexFeatureCacheAndProviderTest {
             override fun clear() = apply { clearAll = true }
 
             override fun commit(): Boolean {
+                // 実際の設定と同様に、永続化に失敗してもメモリ上は更新される。
                 flush(isCommit = true)
-                return true
+                return commitSucceeds
             }
 
             override fun apply() {

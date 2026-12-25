@@ -13,8 +13,8 @@ android {
         applicationId = "net.ryuya_dev.vectorbroadcastguard"
         minSdk = 37
         targetSdk = 37
-        versionCode = 22
-        versionName = "0.2.17"
+        versionCode = 23
+        versionName = "0.2.18"
         ndk {
             // 実機 Galaxy (64bit arm64-v8a) 専用のため libdexkit.so 等の不要 ABI を除外
             abiFilters += "arm64-v8a"
@@ -76,7 +76,7 @@ dependencies {
     compileOnly(project(":hidden-api"))
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
-    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.1")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2")
     implementation("org.luckypray:dexkit:2.3.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("io.github.libxposed:api:102.0.0")

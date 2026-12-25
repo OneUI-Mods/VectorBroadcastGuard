@@ -3,9 +3,9 @@ package net.ryuya_dev.vectorbroadcastguard
 import android.content.IIntentReceiver
 import android.os.Bundle
 
-/** The reviewed modern queues keep the active delivery separately from ReceiverList.curBroadcast. */
-internal class ReceiverRetirement(loader: ClassLoader, controller: Class<*>) {
-    private val dex = BroadcastDexResolvers.resolveRetirement()
+/** 対象の配信キューは配信中の情報を ReceiverList.curBroadcast とは別に保持する。 */
+internal class ReceiverRetirement(loader: ClassLoader, controller: Class<*>, cache: DexFeatureCache.Session) {
+    private val dex = BroadcastDexResolvers.resolveRetirement(cache)
     private val queueClass = loader.loadClass(dex?.queueClass ?: "com.android.server.am.BroadcastQueueImpl")
     private val processQueue = loader.loadClass(dex?.processQueueClass ?: "com.android.server.am.BroadcastProcessQueue")
     private val record = loader.loadClass(dex?.recordClass ?: "com.android.server.am.BroadcastRecord")
@@ -65,7 +65,7 @@ internal class ReceiverRetirement(loader: ClassLoader, controller: Class<*>) {
             if (!filter.isInstance(target)) return
             if (listReceiver.get(filterList.get(target)) !== receiver) return
             if ((delivery.get(active) as IntArray).getOrNull(index) != STATE_SCHEDULED) return
-            // Advance only this dead receiver, preserving the previous ordered result.
+            // 順序付き配信の結果を保ち、切断された受信側の分だけ配信を進める。
             finish.invoke(
                 broadcastQueue, owner, resultCode.getInt(active), resultData.get(active),
                 resultExtras.get(active), resultAbort.getBoolean(active),
