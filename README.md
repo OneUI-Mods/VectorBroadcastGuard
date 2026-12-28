@@ -1,14 +1,15 @@
 # Vector Broadcast Guard
 
-[日本語](README.md) · [English](README.en.md)
+**日本語** | [English](README.en.md) | [한국어](docs/README.ko.md) | [简体中文](docs/README.zh-CN.md) | [繁體中文](docs/README.zh-TW.md) | [Русский](docs/README.ru.md) | [Português (Brasil)](docs/README.pt-BR.md) | [Bahasa Indonesia](docs/README.id.md) | [Türkçe](docs/README.tr.md) | [Español](docs/README.es.md)
 
-Vector Broadcast Guard は、公式 Vector 向けのヘッドレス libxposed モジュールです。切断済みのブロードキャスト受信登録を整理し、ADB の差分インストール後も Vector デーモンからモジュール APK を参照できるようにします。Vector 本体は変更しません。
+Vector Broadcast Guard は、公式 Vector 向けのヘッドレス libxposed モジュールです。ランチャーアイコンやアプリ UI は持たず、バックグラウンドで切断済みのブロードキャスト受信登録を整理し、ADB の差分インストール後も Vector デーモンからモジュール APK を参照できるようにします。Vector 本体は変更しません。
 
 ## 主な機能
 
 - **受信登録の整理** — Vector の受信側が切断されると、Android に残った登録を解除します。アプリのインストールや更新時に、切断済みの受信側への配信が原因でシステムプロセスに例外が発生するのを防ぎます。
 - **APK の複製と照合** — システム側でアプリのインストールや更新を検知し、Guard に通知します。ADB の差分インストールで Vector デーモンから見えなくなったモジュール APK を、root 権限でデーモンのマウント名前空間に複製し、元の APK と照合します。
 - **複製の維持と削除** — ソフトリブート後もデーモンが動作していれば複製を維持します。通常の全体更新時やモジュールの完全削除時には、不要になった複製を削除します。
+- **ホットリロード対応** — Vector Broadcast Guard 自身の更新時にも、Vector のホットリロードで安全にフックを再適用できます。
 
 更新直後にホットリロードできるかどうかは、各モジュールの対応状況にも依存します。
 
@@ -25,6 +26,16 @@ Vector Broadcast Guard は、公式 Vector 向けのヘッドレス libxposed �
 2. Vector のモジュール一覧で **Vector Broadcast Guard** を有効にし、システムフレームワーク（`system`）に適用します。
 3. ソフトリブートしてシステムフレームワークにモジュールを読み込ませます。
 4. KernelSU などで **Vector Broadcast Guard** に root 権限を許可します。
+
+本モジュールはヘッドレス構成のため、インストール後もホーム画面やアプリ一覧に設定アプリは表示されません。
+
+## 対応言語
+
+Vector Broadcast Guard はアプリ UI を持たないヘッドレスモジュールですが、README ドキュメントは以下の **全 10 言語** で提供しています。
+
+- 日本語、English、한국어、简体中文、繁體中文、Русский、Português (Brasil)、Bahasa Indonesia、Türkçe、Español
+
+ページ先頭の言語切替バーから各言語のドキュメントを閲覧できます。
 
 ## 互換性とブートループ保護
 
