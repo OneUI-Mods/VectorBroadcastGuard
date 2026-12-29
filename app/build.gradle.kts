@@ -13,8 +13,8 @@ android {
         applicationId = "net.ryuya_dev.vectorbroadcastguard"
         minSdk = 37
         targetSdk = 37
-        versionCode = 23
-        versionName = "0.2.18"
+        versionCode = 24
+        versionName = "0.2.19"
         ndk {
             // 実機 Galaxy (64bit arm64-v8a) 専用のため libdexkit.so 等の不要 ABI を除外
             abiFilters += "arm64-v8a"
@@ -70,6 +70,12 @@ android {
             )
         }
     }
+}
+
+tasks.withType<Test>().configureEach {
+    // ライセンス本文や一覧だけを変更した場合も、収録内容を再検証する。
+    inputs.dir("src/main/assets/legal")
+    inputs.files(rootProject.file("LICENSE"), rootProject.file("THIRD_PARTY_NOTICES.md"))
 }
 
 dependencies {

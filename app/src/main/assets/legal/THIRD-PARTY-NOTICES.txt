@@ -1,0 +1,38 @@
+Vector Broadcast Guard — ライセンス一覧
+
+本モジュールの独自コードは MIT ライセンスです。Copyright (c) 2026 ryuya0124
+本文は PROJECT-MIT.txt にあります。以下のファイル名はすべて APK 内の
+assets/legal/ を基準としています。
+
+ランタイム依存
+
+- org.luckypray:dexkit:2.3.1 — LGPL-3.0 / Apache-2.0 — DEXKIT-2.3.1.txt
+  Copyright LuckyPray and contributors.
+  コアには LGPL-3.0-or-later、Kotlin ラッパーには Apache-2.0 が適用されます。
+  LGPL v3 に組み込まれている GNU GPL v3（GPL-3.0）の全文も同じファイルに収録しています。
+  https://github.com/LuckyPray/DexKit/tree/2.3.1
+
+- dev.rikka.ndk.thirdparty:cxx:1.2.0 — Apache-2.0 WITH LLVM-exception — LIBCXX-1.2.0.txt
+  LLVM libc++ (Android Prefab)
+  https://github.com/RikkaW/libcxx-prefab
+
+- com.google.flatbuffers:flatbuffers-java:23.5.26 — Apache-2.0 — APACHE-2.0.txt
+  https://github.com/google/flatbuffers/tree/v23.5.26
+
+- io.github.libxposed:service:102.0.0 — Apache-2.0 — APACHE-2.0.txt
+- io.github.libxposed:interface:102.0.0 — Apache-2.0 — APACHE-2.0.txt
+  libxposed contributors
+  https://github.com/libxposed/service
+
+- dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2 — MIT — PROJECT-MIT.txt
+  Copyright (c) 2026 ryuya0124
+  https://github.com/Android-Mods-Tools/xposed-runtime-kit/tree/v0.2.2
+
+- org.jetbrains.kotlin:kotlin-stdlib:2.5.0 — Apache-2.0 / BSD-3-Clause / Boost-1.0 — KOTLIN-2.5.0.txt
+  GWT、Guava、ThreeTen Backport、Boost 由来のコードに関する表示を含みます。
+  https://github.com/JetBrains/kotlin/tree/v2.5.0/license
+
+Kotlin 標準ライブラリ経由で解決されるアノテーション
+
+- org.jetbrains:annotations:13.0 — Apache-2.0 — APACHE-2.0.txt
+  https://github.com/JetBrains/intellij-community
