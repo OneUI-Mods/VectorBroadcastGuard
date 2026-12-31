@@ -11,10 +11,10 @@ android {
 
     defaultConfig {
         applicationId = "net.ryuya_dev.vectorbroadcastguard"
-        minSdk = 37
+        minSdk = 36
         targetSdk = 37
-        versionCode = 24
-        versionName = "0.2.19"
+        versionCode = 25
+        versionName = "0.2.20"
         ndk {
             // 実機 Galaxy (64bit arm64-v8a) 専用のため libdexkit.so 等の不要 ABI を除外
             abiFilters += "arm64-v8a"
