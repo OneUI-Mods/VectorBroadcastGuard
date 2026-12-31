@@ -58,3 +58,9 @@ Vector Broadcast Guard는 앱 UI가 없는 헤드리스 모듈이지만, README 
 ```sh
 tools/build-release.sh
 ```
+
+## 개발 후원하기
+
+이 프로젝트가 도움이 되었다면 [GitHub Sponsors](https://github.com/sponsors/ryuya0124)를 통해 개발을 후원해 주세요.
+
+[![개발 후원하기](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

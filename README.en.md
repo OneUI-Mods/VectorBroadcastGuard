@@ -58,3 +58,9 @@ To produce an APK signed with a local key, run the following script. It performs
 ```sh
 tools/build-release.sh
 ```
+
+## Support development
+
+If this project helps you, consider supporting my work on [GitHub Sponsors](https://github.com/sponsors/ryuya0124).
+
+[![Support development](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

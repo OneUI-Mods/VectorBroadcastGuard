@@ -58,3 +58,9 @@ Vector Broadcast Guard 是无应用界面的无头（headless）模块，但 REA
 ```sh
 tools/build-release.sh
 ```
+
+## 支持开发
+
+如果这个项目对你有帮助，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/ryuya0124) 支持我的开发工作。
+
+[![支持开发](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)

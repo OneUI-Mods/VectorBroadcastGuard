@@ -58,3 +58,9 @@ Vector Broadcast Guard 是沒有應用程式介面的無介面（headless）模�
 ```sh
 tools/build-release.sh
 ```
+
+## 支持開發
+
+如果這個專案對你有幫助，歡迎透過 [GitHub Sponsors](https://github.com/sponsors/ryuya0124) 支持我的開發工作。
+
+[![支持開發](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)
