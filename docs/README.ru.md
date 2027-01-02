@@ -1,5 +1,9 @@
 # Vector Broadcast Guard
 
+[![GitHub stars](https://img.shields.io/github/stars/OneUI-Mods/VectorBroadcastGuard?style=flat-square&color=e0a500)](https://github.com/OneUI-Mods/VectorBroadcastGuard/stargazers)
+[![GitHub release downloads](https://img.shields.io/github/downloads/OneUI-Mods/VectorBroadcastGuard/total?style=flat-square&color=007ec6)](https://github.com/OneUI-Mods/VectorBroadcastGuard/releases)
+[![GitHub release](https://img.shields.io/github/v/release/OneUI-Mods/VectorBroadcastGuard?style=flat-square&color=2da44e)](https://github.com/OneUI-Mods/VectorBroadcastGuard/releases/latest)
+
 [日本語](../README.md) | [English](../README.en.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | **Русский** | [Português (Brasil)](README.pt-BR.md) | [Bahasa Indonesia](README.id.md) | [Türkçe](README.tr.md) | [Español](README.es.md)
 
 Vector Broadcast Guard — это фоновый (headless) модуль libxposed для официального Vector. У него нет значка в лаунчере и пользовательского интерфейса: модуль работает в фоне, очищает устаревшие регистрации приёмников широковещательных сообщений и сохраняет видимость APK-файлов модулей для демона Vector после инкрементальной установки через ADB. Сам Vector при этом не изменяется.
