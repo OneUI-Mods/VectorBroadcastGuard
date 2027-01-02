@@ -24,9 +24,9 @@ assets/legal/ を基準としています。
   libxposed contributors
   https://github.com/libxposed/service
 
-- dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2 — MIT — PROJECT-MIT.txt
+- dev.ryuya.xposedkit:xposed-runtime-kit:0.2.3 — MIT — PROJECT-MIT.txt
   Copyright (c) 2026 ryuya0124
-  https://github.com/Android-Mods-Tools/xposed-runtime-kit/tree/v0.2.2
+  https://github.com/Android-Mods-Tools/xposed-runtime-kit/tree/v0.2.3
 
 - org.jetbrains.kotlin:kotlin-stdlib:2.5.0 — Apache-2.0 / BSD-3-Clause / Boost-1.0 — KOTLIN-2.5.0.txt
   GWT、Guava、ThreeTen Backport、Boost 由来のコードに関する表示を含みます。

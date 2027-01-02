@@ -63,7 +63,7 @@ class LegalAssetsTest {
             Triple("com.google.flatbuffers:flatbuffers-java:23.5.26", "Apache-2.0", "APACHE-2.0.txt"),
             Triple("io.github.libxposed:service:102.0.0", "Apache-2.0", "APACHE-2.0.txt"),
             Triple("io.github.libxposed:interface:102.0.0", "Apache-2.0", "APACHE-2.0.txt"),
-            Triple("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2", "MIT", "PROJECT-MIT.txt"),
+            Triple("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.3", "MIT", "PROJECT-MIT.txt"),
             Triple("org.jetbrains.kotlin:kotlin-stdlib:2.5.0", "Apache-2.0 / BSD-3-Clause / Boost-1.0", "KOTLIN-2.5.0.txt"),
             Triple("org.jetbrains:annotations:13.0", "Apache-2.0", "APACHE-2.0.txt"),
         )

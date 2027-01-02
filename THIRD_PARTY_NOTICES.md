@@ -14,7 +14,7 @@ APK を ZIP として開くと、`assets/legal/` に[ライセンス一覧](app/
 | [`com.google.flatbuffers:flatbuffers-java:23.5.26`](https://github.com/google/flatbuffers/tree/v23.5.26) | Apache-2.0 | [APACHE-2.0.txt](app/src/main/assets/legal/APACHE-2.0.txt) |
 | [`io.github.libxposed:service:102.0.0`](https://github.com/libxposed/service) | Apache-2.0 | [APACHE-2.0.txt](app/src/main/assets/legal/APACHE-2.0.txt) |
 | [`io.github.libxposed:interface:102.0.0`](https://github.com/libxposed/service) | Apache-2.0 | [APACHE-2.0.txt](app/src/main/assets/legal/APACHE-2.0.txt) |
-| [`dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2`](https://github.com/Android-Mods-Tools/xposed-runtime-kit/tree/v0.2.2) | MIT | [PROJECT-MIT.txt](app/src/main/assets/legal/PROJECT-MIT.txt) |
+| [`dev.ryuya.xposedkit:xposed-runtime-kit:0.2.3`](https://github.com/Android-Mods-Tools/xposed-runtime-kit/tree/v0.2.3) | MIT | [PROJECT-MIT.txt](app/src/main/assets/legal/PROJECT-MIT.txt) |
 | [`org.jetbrains.kotlin:kotlin-stdlib:2.5.0`](https://github.com/JetBrains/kotlin/tree/v2.5.0/license) | Apache-2.0 / BSD-3-Clause / Boost-1.0 | [KOTLIN-2.5.0.txt](app/src/main/assets/legal/KOTLIN-2.5.0.txt) |
 
 - **DexKit** のコアには LGPL-3.0-or-later、Kotlin ラッパーには Apache-2.0 が適用されます。LGPL v3 に組み込まれている GNU GPL v3（GPL-3.0）の全文も同じファイルに収録しています。

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
+import dev.ryuya.xposedkit.CancelHandle
 import dev.ryuya.xposedkit.CrashGuardPolicy
 import dev.ryuya.xposedkit.CrashGuardState
 import java.io.File
@@ -11,7 +12,10 @@ import java.util.Properties
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ThreadLocalRandom
 
-/** 50 秒以内の未完了起動が 600 秒以内の間隔で 3 回続いたら、次の登録から抑止する。 */
+/**
+ * 最低 15 秒待ってから起動完了を 5 秒ごとに確認し、遅くとも 50 秒で正常起動として確定する。
+ * 最初の試行を起点とする 600 秒の固定窓内で未完了の起動が 3 回続いたら、次のフック登録から抑止する。
+ */
 internal class SystemServerCrashGuard(
     private val stateFile: File = File(DEFAULT_STATE_FILE),
     private val moduleVersion: Int = BuildConfig.VERSION_CODE,
@@ -44,7 +48,7 @@ internal class SystemServerCrashGuard(
         val current = previous?.state ?: CrashGuardState()
         val epoch = maxOf(remoteResetEpoch, current.resetEpoch)
         val (allowed, next) = CrashGuardPolicy.evaluateBegin(
-            current = current.copy(windowStartAtMs = current.lastAttemptAtMs),
+            current = current,
             moduleVersion = moduleVersion,
             scopeSignature = fingerprint,
             resetEpoch = epoch,
@@ -60,7 +64,7 @@ internal class SystemServerCrashGuard(
         }
 
         val attemptId = sequence.updateAndGet { maxOf(1L, it + 1L, (previous?.attemptId ?: 0L) + 1L) }
-        // 実際の未完了回数と直前の起動時刻だけを戻す。旧タイマーの識別子は復活させない。
+        // 窓内の試行を取り消すときは未完了回数、窓の起点、直前の起動時刻を戻す。旧試行の識別子は復活させない。
         val rollback = if (next.strikes > 1) current else CrashGuardPolicy.evaluateHealthy(moduleVersion, fingerprint, epoch)
         Attempt(attemptId, rollback, writeRecord(next, attemptId))
     }
@@ -71,8 +75,8 @@ internal class SystemServerCrashGuard(
         private val rollback: CrashGuardState,
         private val recorded: Boolean,
     ) {
-        private var timer: Runnable? = null
-        private var removeTimer: (() -> Unit)? = null
+        private var timerGeneration = 0L
+        private var cancelHandle: CancelHandle? = null
 
         fun scheduleHealthy(handler: Handler) = scheduleHealthyWith { task, delay ->
             check(handler.postDelayed(task, delay)) { "健全化タイマーを予約できません" }
@@ -80,31 +84,40 @@ internal class SystemServerCrashGuard(
         }
 
         @Synchronized
-        internal fun scheduleHealthyWith(scheduler: (Runnable, Long) -> () -> Unit) {
+        internal fun scheduleHealthyWith(
+            minDelayMs: Long = HEALTHY_MIN_DELAY_MS,
+            maxDelayMs: Long = HEALTHY_DELAY_MS,
+            pollIntervalMs: Long = HEALTHY_POLL_INTERVAL_MS,
+            isBootCompleted: () -> Boolean = CrashGuardPolicy::isSystemBootCompleted,
+            scheduler: (Runnable, Long) -> () -> Unit,
+        ) {
             cancelTimer()
-            lateinit var task: Runnable
-            task = Runnable {
-                synchronized(this) {
-                    if (timer !== task) return@Runnable
-                    timer = null
-                    removeTimer = null
-                    markHealthy()
-                }
-            }
-            timer = task
-            try {
-                removeTimer = scheduler(task, HEALTHY_DELAY_MS)
-            } catch (error: Throwable) {
-                timer = null
-                throw error
-            }
+            val expectedGeneration = timerGeneration
+            cancelHandle = CrashGuardPolicy.scheduleSystemHealthy(
+                schedule = { delayMs, task ->
+                    val remove = scheduler(task, delayMs)
+                    CancelHandle { remove() }
+                },
+                onHealthy = Runnable {
+                    // キットが内部ロックを解放した後で世代を確認し、永続化まで取り消しと排他する。
+                    synchronized(this) {
+                        if (timerGeneration != expectedGeneration) return@Runnable
+                        cancelHandle = null
+                        markHealthy()
+                    }
+                },
+                minDelayMs = minDelayMs,
+                maxDelayMs = maxDelayMs,
+                pollIntervalMs = pollIntervalMs,
+                isBootCompleted = isBootCompleted,
+            )
         }
 
         @Synchronized
         fun cancelTimer() {
-            timer = null
-            removeTimer?.invoke()
-            removeTimer = null
+            timerGeneration += 1L
+            cancelHandle?.cancel()
+            cancelHandle = null
         }
 
         @Synchronized
@@ -207,7 +220,9 @@ internal class SystemServerCrashGuard(
         const val KEY_RESET_EPOCH = "reset_epoch"
         const val WINDOW_MS = CrashGuardPolicy.DEFAULT_STRIKE_WINDOW_MS
         const val MAX_CONSECUTIVE_FAILURES = CrashGuardPolicy.DEFAULT_MAX_STRIKES
+        const val HEALTHY_MIN_DELAY_MS = CrashGuardPolicy.DEFAULT_SYSTEM_BOOT_HEALTHY_MIN_DELAY_MS
         const val HEALTHY_DELAY_MS = CrashGuardPolicy.DEFAULT_SYSTEM_HEALTHY_DELAY_MS
+        const val HEALTHY_POLL_INTERVAL_MS = CrashGuardPolicy.DEFAULT_SYSTEM_BOOT_POLL_INTERVAL_MS
         private val sequence = AtomicLong(ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE / 2))
         val default: SystemServerCrashGuard by lazy { SystemServerCrashGuard() }
 
